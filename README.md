@@ -1,6 +1,6 @@
 # TileLang TIR→MLIR Checker
 
-检查 TileLang 从 TIR 到结构化 MLIR（Linalg）降级过程中的编译语义一致性，通过结构校验与独立数值模拟对照，捕捉“IR 语法结构合法，但编译后算错数”的静默编译 Bug。
+检查 TileLang 从 TIR 到结构化 MLIR（Linalg）的降级语义。独立编译 03/04 并在 RV64 上快速对照数值；出现差异时，可用 TIR/MLIR 解释器及原始 IR 行号溯源。
 
 ```text
 TileLang 算子 + 适配文件
@@ -13,7 +13,10 @@ export: 真实编译，截取 5 阶段 IR
                         03_mlir_linalg -> 04_mlir_final
           |
           v
-check: 文件校验 + 基础规则 + 官方结构验证(可选) + 各阶段独立数值模拟
+check: 文件校验 + 基础规则 + 官方结构验证(可选)
+  ir: 各阶段独立数值模拟
+  native: 03/04 独立编译与真机对照
+  hybrid: 真机发现数值差异时回放首个反例
           |
           v
 诊断 + 首个反例 + 原始 IR + 数组证据
@@ -30,11 +33,13 @@ run = export + check
 
 ## 当前能力与验证基线
 
-- **实测覆盖率（SG2044 · 520 份正式算子快照，官方对象模式）：**
+- **SG2044 真机普查（520 份正式快照，487 个唯一五阶段指纹）：** 04 独立编译、ELF 校验并加载 **520/520（100.0%）**，03 **519/520（99.8%）**，双阶段具备可调用 ABI **515/520（99.0%）**。形状确定且实际执行的 **372/372** 份全部正常返回，03/04 同输入输出逐位一致，零崩溃、零超时。同输入跨阶段一致不等于独立公式验证。
+- **真机速度（SG2044）：** 全量普查中，每阶段 345 个去重调用的内核耗时中位约 **0.53 ms**；冷启动专项的 7 个算子、14 个阶段中，隔离执行子进程墙钟中位 **1.14 s**（含加载、调用和结果比对）。
+- **Python 对象解释器预检（同一批 520 份正式快照）：**
   - **03 / 04 · MLIR**：`519 / 520`（**99.8%**，仅余 1 份多 `func.func` 入口限制），官方结构校验 `520 / 520` 通过；
   - **02 · TIR**：`346 / 520`（**66.5%**）；
   - **02 + 03 + 04 全链**：`345 / 520`（**66.3%**）。
-- **回归测试：** SG2044 真实 TVM / MLIR 对象全套 `pytest` **417 通过 / 3 预期跳过 / 0 失败**（另 90 个子测试通过）；19 项端到端回归零退化，6 项注入假 Bug 全检出。
+- **回归测试：** SG2044 真实 TVM / MLIR 对象全套 `pytest` **445 通过 / 3 预期跳过 / 0 失败**（另 90 个子测试通过）。Phase 3 的 19 项端到端回归零退化，6 项注入反例全检出。
 - **核心支持范围：**
   - **标量与位运算**：浮点数学函数（`erf / log2 / log1p / sin / cos / pow / fma / frcp` 等）、整数位运算/移位/`clz`/`popcount`、`bitcast`、`fptosi / fptoui`；
   - **TileOp 与归约**：`fill`、`async/tma_copy`、`gemm / gemm_py / wgmma_gemm`、8 种 `tl.tileop.reduce`、`cumsum`、`linalg.matmul` 及转置变体；
@@ -55,8 +60,8 @@ run = export + check
 
 | 工具名称 | 用途 | 核心输入 |
 | --- | --- | --- |
-| `run_operator` | 串联 `export → check`，单算子一键编译导出并语义检查 | `adapter`、`out_dir`（可选）、`operator_name`、`static_only` 等 |
-| `check_trace` | 校验并动态模拟已有五阶段 Trace（支持官方 TVM/MLIR 与独立参考） | `trace_dir`、`dynamic`、`case`、`tir_backend`、`mlir_backend` 等 |
+| `run_operator` | 编译导出五阶段；可对照 03、04 和完整编译产物的真机输出 | `adapter`、`execution_mode`、`out_dir`、`operator_name`、`static_only` 等 |
+| `check_trace` | 校验已有 Trace；可选择 IR 模拟、独立编译 03/04 后真机执行，或真机发现差异后回放 IR | `trace_dir`、`execution_mode`、`case`、`dynamic`、`tir_backend`、`mlir_backend` 等 |
 | `show_ir` | 校验 manifest 指纹后按阶段（`00`–`04`）和行号返回原始 IR 片段 | `trace_dir`、`stage`、`start`、`end` |
 | `export_trace` | 在兼容 TileLang RISC-V 环境中真实编译适配器，导出五阶段快照 | `adapter`、`out_dir`、`timeout` |
 
@@ -66,7 +71,9 @@ run = export + check
 
 **方式一：本机通过 SSH 按需远程拉起服务器 MCP（推荐）**
 
-先配置可非交互认证且核验过主机密钥的 SSH 别名（如 `<sg2044-host>`），再在部署目录放置 [scripts/run-tir-mlir-mcp.sh](scripts/run-tir-mlir-mcp.sh)（按服务器实际路径调整脚本内环境变量），客户端 `mcpServers` 配置如下：
+在 SG2044 部署目录中，将可执行的 [run-tir-mlir-mcp.sh](scripts/run-tir-mlir-mcp.sh) 与 `tir_mlir_checker/` 放在同一级。脚本加载 `$HOME/sg2044-tilelang-riscv/checker/env.sh` 中既有的 TileLang、TVM 和 Buddy LLVM 环境，默认使用 `tvm/official`、该环境的 Python 和 `mlir-opt`，真机编译使用 Clang `-O0`，产物默认写入部署目录下的 `runs/`。两种接入方式共用这份脚本。
+
+在本机先配置可非交互认证且已核验主机密钥的 SSH 别名，用实际别名替换 `<sg2044-host>`：
 
 ```json
 {
@@ -79,7 +86,7 @@ run = export + check
 }
 ```
 
-**方式二：在已安装环境的同机直接启动**
+**方式二：Agent 在 SG2044 本机直接启动**
 
 ```json
 {
@@ -92,7 +99,7 @@ run = export + check
 }
 ```
 
-> **提示：** SSH 接入时，传入的 `trace_dir`、`adapter` 路径以及返回的产物路径均位于远程服务器；省略 `out_dir` 且已设置 `TIR_MLIR_DEFAULT_OUT_ROOT` 时，会在其下创建不冲突的独立运行目录。可通过 `TIR_MLIR_DEFAULT_TIR_BACKEND`、`TIR_MLIR_DEFAULT_MLIR_BACKEND`、`TIR_MLIR_IR_PYTHON`、`TIR_MLIR_MLIR_OPT` 配置默认官方后端（显式工具入参优先级更高）。
+> 两种接入方式的 `trace_dir`、`adapter`、`case` 和产物路径都在 SG2044 上。省略 `out_dir` 时服务会在 `TIR_MLIR_DEFAULT_OUT_ROOT` 下分配新目录；显式工具入参优先于后端和工具链环境默认值。
 
 ---
 
@@ -140,8 +147,8 @@ tir-mlir-check show --trace tests/fixtures/traces/十算子-2026-11-11/Where \
 | 命令 | 输入与用途 |
 | --- | --- |
 | `export --adapter ... --out ...` | 在兼容 TileLang RISC-V 环境中真实编译并截取五阶段快照与对象 JSON |
-| `run --adapter ... --operator ... --out ...` | `export → check`，默认包含动态对照；`--static-only` 仅静态检查 |
-| `check --trace ...` | 检查单算子五阶段目录；`--dynamic --case ...` 启用各阶段独立数值模拟与有限形状符号检查 |
+| `run --adapter ... --operator ... --out ...` | `export → check`，默认包含 IR 动态对照；`--static-only` 仅静态检查；`--execution-mode native\|hybrid` 运行 RV64 |
+| `check --trace ...` | `--dynamic --case ...` 启用 IR 数值模拟与有限符号检查；`--execution-mode native\|hybrid --case ...` 从 03/04 各自编译并在真机验证 |
 | `show --trace ... --stage 03 --start 60 --end 85` | 校验输入完整性后返回原始 IR 片段、指纹与行号 |
 
 命令不在 `PATH` 时可用 `python -m tir_mlir_checker`；Python API 为 `tir_mlir_checker.check()`。常用参数包括 `--operator`、`--out`、`--tir-backend ast|tvm`、`--mlir-backend text|official`、`--mlir-opt`、`--ir-python`、`--seed`、`--timeout`（`export/run` 默认 600s，`check` 默认 120s，范围 1–3600s）、`--max-steps`（默认 2,000,000）及 `--translation`。
@@ -162,6 +169,50 @@ tir-mlir-check check --trace /path/to/trace --operator Where \
   --dynamic --case /path/to/adapter.py --out /tmp/where-official-001
 ```
 
+### 选择 `execution_mode`
+
+| 模式 | 行为 | 适用场景 |
+| --- | --- | --- |
+| `ir`（默认） | 用 TIR/MLIR 解释器检查已有快照；`check` / `check_trace` 可指定 `dynamic` 与 `case` | 在任意具备 Python 依赖的本机离线检查已有快照，或显式追踪 IR 语义 |
+| `native` | 03 与 04 独立编译，在隔离进程里运行同一组用例；`run` / `run_operator` 另记录完整编译产物 `final_native` | SG2044 批量真机筛查 |
+| `hybrid` | 先跑真机；全通过时跳过 IR 数值模拟；真机返回 `1` 时自动用解释器回放首个反例，并提供行号证据 | 两种 SG2044 MCP 接入方式的首选 |
+
+真机编译与执行，以及本项目的 TileLang RISC-V 编译导出，需在配置好工具链的 RISC-V Linux 主机运行。已有快照的 `ir`（轻量后端）和 `show` 可在本机离线使用。官方结构验证可与真机证据分别记录。
+
+### SG2044 真机执行
+
+在 SG2044 加载匹配的 TileLang、MLIR Python 和 RISC-V 工具链后，从 Checker 目录运行：
+
+```bash
+run="$(mktemp -d)"
+python -m tir_mlir_checker run --execution-mode native \
+  --adapter "$PWD/tests/adapters/native_add_one.py" --out "$run/result" \
+  --tir-backend tvm --mlir-backend official
+
+# 已有 Trace：分别编译 03 和 04，无需 make_kernel()
+python -m tir_mlir_checker check --execution-mode hybrid \
+  --trace /path/to/trace --case /path/to/case.py --out "$run/check" \
+  --tir-backend tvm --mlir-backend official
+```
+
+连接运行此版本的 SG2044 MCP 服务时，可发送同等请求（适配文件为服务端路径）：
+
+```json
+{
+  "name": "run_operator",
+  "arguments": {
+    "adapter": "/path/to/deployed/checker/tests/adapters/native_add_one.py",
+    "execution_mode": "hybrid"
+  }
+}
+```
+
+两条命令都默认使用 `ir`。选择 `native` 时，先核对清单 SHA-256，再分别把原始 03/04 降级成 `stage03_native.so` / `stage04_native.so`；03 只先展开 Linalg，没有执行 03→04 的 `canonicalize/cse`。两个子进程使用同一份冻结的测试输入，并在 `native_execution.stages` 单列结果；`run` 还保留 TileLang 完整产物的 `final_native`。每份结果包含编译命令、耗时、ELF SHA-256、逐元素统计和首个差异。可以用 `--mlir-opt`、`--mlir-translate`、`--clang`、`--llvm-root` 显式配置，或设置同名的 `TIR_MLIR_*` 环境变量；默认从 `mlir-opt` 同目录推导编译器、在工具链根目录的 `lib/` 查找运行库。
+
+选择 `hybrid` 时，只有真机检出数值差异才回放 IR。真机仍跑所有用例，IR 只回放最早失败阶段的首个反例；结果和行号在 `ir_check`，并标注回放用例与快照是否绑定。官方结构验证单列在 `official_verification`。单纯的真机终值对照定位到检查边界，不证明写覆盖，也不能单独给出根因行。真机进程超时或因信号退出返回 `3`；缺少所需工具或目标不是 riscv64 Linux 返回 `4`，不回退 QEMU 或解释器。
+
+03/04 支持单入口、零返回值、连续的 ranked MemRef 与受支持的标量混合参数；动态形状与 stride 须能用 manifest 绑定的 00 TIR 对象核验。完整编译产物入口目前只接受静态连续 MemRef。CLI 与 MCP 只应处理可信 Trace 和 Python 适配文件；进程隔离用于处理崩溃和控制超时。
+
 ### 退出码与交付产物
 
 | 退出码 | 含义 | 主要产出物 |
@@ -177,7 +228,7 @@ tir-mlir-check check --trace /path/to/trace --operator Where \
 <details>
 <summary>支持范围与证据严谨性细节说明</summary>
 
-1. **五类证据严格区分：** 官方结构验证（`tir_verification` / `mlir_python_verification` / `mlir_verification`）、解释器预检准入、有限用例数值一致性（`semantic_conclusion=bounded_checks_passed`）、Agent 翻译补执行（`agent_translation`，不会覆盖或升级主退出码），以及目标硬件机器码实机执行，五者各自独立记录、互不替代。
+1. **证据分别报告：** 官方结构验证、解释器预检准入、IR 有限用例模拟、Agent 翻译补执行与机器码实测各有独立结论；`03_native`、`04_native`、`final_native` 也须分别记录。`agent_translation` 不会覆盖或升级主退出码。
 2. **指纹与行号：** SHA-256 绑定文件与对象打印一致性；当 TIR `original_span` 或 MLIR `loc` 指向 DSL 源码而非 Trace 行号时保留节点路径，不混淆两者。
 3. **数值与舍入契约：** 标量运算、归约次序与低精度转换保留原位宽与语义；`f32↔bf16/f16` 默认 RNE；`--seed` 默认 `0`，不可为求通过而放宽容差、忽略未知操作或跳过屏障/同步。
 4. **安全边界：** `case`、`TVMScript` 与 `--translation` 在隔离子进程运行普通 Python，仅应用于可信输入。

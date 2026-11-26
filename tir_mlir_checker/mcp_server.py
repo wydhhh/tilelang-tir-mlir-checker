@@ -12,6 +12,7 @@ import traceback
 from . import __version__, check
 from .capture import export_trace
 from .cli import _response
+from .mlir_native import EXECUTION_MODES
 from .naming import validate_operator_name
 from .trace_io import InputError, excerpt
 
@@ -36,6 +37,13 @@ _EXPORT_TIMEOUT = dict(_TIMEOUT, default=600)
 _OUT = _string("New server-side output directory. Omit for a unique directory.")
 _ADAPTER = _string("Trusted server-side Python adapter with make_kernel(); dynamic run also needs make_cases(seed).")
 _TRACE = _string("Server-side directory for a single operator's five-stage trace.")
+_NATIVE = {
+    "execution_mode": dict(_string("ir (default), native RV64, or hybrid (IR replay on a native mismatch).",
+                                    enum=list(EXECUTION_MODES)), default="ir"),
+    "mlir_translate": _string("Override the server's mlir-translate in native/hybrid mode."),
+    "clang": _string("Override the server's clang in native/hybrid mode."),
+    "llvm_root": _string("Toolchain / runner library root in native/hybrid mode."),
+}
 _COMMON = {
     "operator_name": _string("Display name: 1–100 letters, digits, underscores, hyphens or dots.", maxLength=100),
     "out_dir": _OUT,
@@ -57,14 +65,16 @@ def _tool(name, description, *required, **properties):
 
 
 TOOLS = {item["name"]: item for item in (
-    _tool("run_operator", "Compile and export five stages, then check them with the same adapter.", "adapter",
-          adapter=_ADAPTER, static_only=_flag("Skip dynamic comparisons."), timeout=_EXPORT_TIMEOUT, **_COMMON),
+    _tool("run_operator", "Compile and export five stages, then check them with the same adapter. "
+          "Native mode executes this compilation's RV64 ELF on the server instead of interpreting IR.", "adapter",
+          adapter=_ADAPTER, static_only=_flag("Skip dynamic comparisons; only available in ir mode."),
+          timeout=_EXPORT_TIMEOUT, **_NATIVE, **_COMMON),
     _tool("check_trace", "Check a five-stage trace. Dynamic comparisons require a trusted case adapter.",
           "trace_dir", trace_dir=_TRACE, dynamic=_flag("Compare each stage with reference cases."),
           semantic=_flag("Request bounded symbolic analysis; use with a case adapter."),
           case=_string("Trusted server-side Python file with make_cases(seed)."),
           translation=_string("Trusted supplemental translation for dynamic checks with case."),
-          timeout=dict(_TIMEOUT, default=120), **_COMMON),
+          timeout=dict(_TIMEOUT, default=120), **_NATIVE, **_COMMON),
     _tool("show_ir", "Read original IR lines; verify recorded fingerprints when present.", "trace_dir", "stage",
           trace_dir=_TRACE, stage=_string("Stage number.", enum=["00", "01", "02", "03", "04"]),
           start=_integer("First line, inclusive.", minimum=1, default=1),
@@ -152,10 +162,20 @@ def _execute(name, args):
     if name == "export_trace":
         return export_trace(args["adapter"], _output(args.get("out_dir")), timeout=timeout)
     options = _check_options(args)
+    mode = args.get("execution_mode", "ir")
+    native_tools = {k: args[k] for k in ("mlir_translate", "clang", "llvm_root") if k in args}
+    if native_tools and mode == "ir":
+        raise InputError("真机工具链参数需要 native 或 hybrid 模式")
     if options["operator_name"] is not None:
         validate_operator_name(options["operator_name"])
     if name == "run_operator":
         out = _output(args.get("out_dir"))
+        if mode != "ir":
+            if args.get("static_only", False):
+                raise InputError("真机模式不能与 static_only 同时使用")
+            from .mlir_native import run_native_pipeline
+            return run_native_pipeline(args["adapter"], out, mode=mode, timeout=timeout,
+                                       native_tools=native_tools, **options)
         trace = out / "trace"
         captured = export_trace(args["adapter"], trace, timeout=timeout)
         if captured["exit_code"] != 0:
@@ -165,6 +185,12 @@ def _execute(name, args):
                              timeout=timeout, **options), capture=captured)
     trace = Path(args["trace_dir"]).expanduser().resolve()
     out = _output(args.get("out_dir"), trace)
+    if mode != "ir":
+        if args.get("dynamic") or args.get("semantic") or "translation" in args:
+            raise InputError("dynamic / semantic / translation 仅用于 ir 模式")
+        from .mlir_native import check_native_trace
+        return check_native_trace(trace, out, case=args.get("case"), mode=mode, timeout=timeout,
+                                  native_tools=native_tools, **options)
     return _checked(trace, out, dynamic=args.get("dynamic", False), semantic=args.get("semantic", False),
                     case=args.get("case"), translation=args.get("translation"), timeout=timeout, **options)
 

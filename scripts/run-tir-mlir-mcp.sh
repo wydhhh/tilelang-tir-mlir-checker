@@ -15,6 +15,7 @@ set -eo pipefail
     export TIR_MLIR_IR_PYTHON="$python"
     export TIR_MLIR_MLIR_OPT="$TILELANG_RISCV_LLVM_ROOT/bin/mlir-opt"
     export TIR_MLIR_DEFAULT_OUT_ROOT="$here/runs"
+    export TILELANG_RISCV_CLANG_OPT_LEVEL=0
     cd -- "$here"
 } >&2
 exec "$python" -m tir_mlir_checker.mcp_server

@@ -9,6 +9,7 @@ import traceback
 from pathlib import Path
 
 from . import __version__, check
+from .mlir_native import EXECUTION_MODES
 from .trace_io import InputError, excerpt
 
 
@@ -49,6 +50,12 @@ def main(argv=None):
     run.add_argument("--tir-python",help="有匹配 TileLang/TVM 的本机 Python；由Agent配置环境")
     run.add_argument('--mlir-backend',choices=['text','official'],default='text',help='official: 不回退文本解析')
     run.add_argument('--ir-python',help='同时具备所选官方前端的本机 Python；由Agent配置环境')
+    for command in (pipeline, run):
+        command.add_argument("--execution-mode", choices=EXECUTION_MODES, default="ir",
+                             help="native: 真机执行；hybrid: 真机发现差异时追加 IR 回放")
+        command.add_argument("--mlir-translate", help="真机编译用 mlir-translate")
+        command.add_argument("--clang", help="真机编译用 clang")
+        command.add_argument("--llvm-root", help="真机编译工具链及运行库根目录")
     show = commands.add_parser("show", help="校验原始文件后，按行号返回一个阶段的片段")
     show.add_argument("--trace", required=True)
     show.add_argument("--stage", required=True, choices=["00", "01", "02", "03", "04"])
@@ -56,6 +63,10 @@ def main(argv=None):
     show.add_argument("--end", type=int, default=80)
     args = parser.parse_args(argv)
     try:
+        native_tools = {k: getattr(args, k) for k in ("mlir_translate", "clang", "llvm_root")
+                        if getattr(args, k, None) is not None}
+        if native_tools and args.execution_mode == "ir":
+            raise InputError("真机工具链参数需要 native 或 hybrid 模式")
         if args.command in {"export", "run"}:
             from .capture import export_trace
             out = Path(args.out).expanduser().resolve()
@@ -65,9 +76,20 @@ def main(argv=None):
             if out.exists():
                 raise InputError("运行目录必须不存在")
             trace = out if args.command == "export" else out / "trace"
-            response = export_trace(args.adapter, trace, timeout=args.timeout)
+            if args.command == "run" and args.execution_mode != "ir":
+                if args.static_only:
+                    raise InputError("真机模式不能与 --static-only 同时使用")
+                from .mlir_native import run_native_pipeline
+                response = run_native_pipeline(
+                    args.adapter, out, mode=args.execution_mode, timeout=args.timeout, native_tools=native_tools,
+                    seed=args.seed, max_steps=args.max_steps,
+                    mlir_opt=args.mlir_opt, operator_name=args.operator,
+                    tir_backend=args.tir_backend, tir_python=args.tir_python,
+                    mlir_backend=args.mlir_backend, ir_python=args.ir_python)
+            else:
+                response = export_trace(args.adapter, trace, timeout=args.timeout)
             code = response["exit_code"]
-            if args.command == "run" and code == 0:
+            if args.command == "run" and args.execution_mode == "ir" and code == 0:
                 captured = response
                 result = check(trace, out_dir=out, dynamic=not args.static_only,
                                case=None if args.static_only else args.adapter,
@@ -84,13 +106,23 @@ def main(argv=None):
         else:
             # Reserve a unique parent; report writer itself requires a new folder.
             out = args.out or str(Path(tempfile.mkdtemp(prefix="tir-mlir-check-")) / "result")
-            result = check(args.trace, out_dir=out, dynamic=args.dynamic,semantic=args.semantic,
-                           case=args.case, mlir_opt=args.mlir_opt,
-                           seed=args.seed,timeout=args.timeout,max_steps=args.max_steps,operator_name=args.operator,
-                           translation=args.translation,tir_backend=args.tir_backend,tir_python=args.tir_python,
-                           mlir_backend=args.mlir_backend,ir_python=args.ir_python)
-            response = _response(result)
-            code = result["exit_code"]
+            options = dict(mlir_opt=args.mlir_opt, seed=args.seed, max_steps=args.max_steps,
+                           operator_name=args.operator, tir_backend=args.tir_backend, tir_python=args.tir_python,
+                           mlir_backend=args.mlir_backend, ir_python=args.ir_python)
+            if args.execution_mode == "ir":
+                result = check(args.trace, out_dir=out, dynamic=args.dynamic, semantic=args.semantic,
+                               case=args.case, timeout=args.timeout, translation=args.translation, **options)
+                response = _response(result)
+            else:
+                if args.dynamic or args.semantic or args.translation is not None:
+                    raise InputError("--dynamic / --semantic / --translation 仅用于 ir 模式")
+                if args.operator is not None:
+                    from .naming import validate_operator_name
+                    validate_operator_name(args.operator)
+                from .mlir_native import check_native_trace
+                response = check_native_trace(args.trace, out, case=args.case, mode=args.execution_mode,
+                                              timeout=args.timeout, native_tools=native_tools, **options)
+            code = response["exit_code"]
     except InputError as exc:
         code = 2
         response = {"tool_status": "input_error", "exit_code": code, "diagnostics": [str(exc)]}

@@ -11,6 +11,7 @@ from pathlib import Path
 import platform
 import runpy
 import sys
+import time
 import traceback
 import uuid
 
@@ -22,7 +23,6 @@ class CaptureUnsupported(Exception):
 
 
 def collect(request):
-    from . import __version__
     if platform.machine() != "riscv64":
         raise CaptureUnsupported("当前采集适配器要求已有 TileLang RISC-V 环境；不支持其他后端。")
     if os.environ.get("LD_PRELOAD") or "libbf16shim" in Path("/proc/self/maps").read_text():
@@ -116,10 +116,32 @@ def collect(request):
         return Tap(result) if tuple(pass_list) == passes else result
     libgen._build_pipeline = build
     os.environ["TILELANG_DISABLE_CACHE"] = "1"
+    started = time.perf_counter()
     compiled = tilelang.compile(kernel, **options)
-    close = getattr(compiled, "close", None)
-    if close:
-        close()
+    compile_seconds = time.perf_counter() - started
+    try:
+        result = finish_trace(out, kernel, seen, tilelang, lower, libgen, tvm_identity,
+                              records, metadata, objects, passes, adapter)
+        if request.get("native_seed") is not None:
+            # Commit the capture separately. A signal in the generated kernel
+            # must not turn a complete, valid trace into a failed export.
+            response = Path(request["response"])
+            temp = response.with_suffix(".tmp")
+            temp.write_text(json.dumps(result, ensure_ascii=False))
+            temp.replace(response)
+            from .native import run_compiled
+            run_compiled(compiled, namespace.get("make_cases"), request["native_seed"], out, result["run_id"],
+                         compile_seconds=round(compile_seconds, 6))
+        return result
+    finally:
+        close = getattr(compiled, "close", None)
+        if close:
+            close()
+
+
+def finish_trace(out, kernel, seen, tilelang, lower, libgen, tvm_identity,
+                 records, metadata, objects, passes, adapter):
+    from . import __version__
     if seen != set(range(5)):
         raise CaptureUnsupported(f"真实编译未产生五阶段，实际阶段：{sorted(seen)}")
     source_files = {}
@@ -146,6 +168,10 @@ def collect(request):
 
 def main():
     request = json.loads(Path(sys.argv[1]).read_text())
+    if request.get("native_seed") is not None:
+        import resource
+        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    response = Path(request["response"])
     try:
         result = collect(request)
     except (CaptureUnsupported, ImportError) as exc:
@@ -155,7 +181,10 @@ def main():
         result = {"tool_status": "tool_error", "exit_code": 3,
                   "diagnostics": [f"{type(exc).__name__}: {exc}"]}
         traceback.print_exc()
-    Path(request["response"]).write_text(json.dumps(result, ensure_ascii=False))
+    # In native mode collect() may already have committed the trace before an
+    # unexpected error. Let the parent report any missing native result.
+    if not response.exists():
+        response.write_text(json.dumps(result, ensure_ascii=False))
     return result["exit_code"]
 
 

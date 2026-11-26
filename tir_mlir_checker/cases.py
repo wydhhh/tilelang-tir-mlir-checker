@@ -20,7 +20,7 @@ class Comparison:
 @dataclass
 class TestCase:
     name: str
-    arguments: tuple[np.ndarray, ...]
+    arguments: tuple[np.ndarray | np.generic, ...]
     outputs: tuple[int, ...]
     expected: tuple[np.ndarray, ...]
     symbols: dict[str, int] = field(default_factory=dict)
@@ -29,7 +29,15 @@ class TestCase:
     inouts: tuple[int, ...] = ()  # initialized writable args; may include auxiliary workspace
 
 
-def validate_case(case):
+NATIVE_FLOAT_DTYPES = frozenset(("bfloat16", "float8_e4m3fn", "float8_e5m2"))
+
+
+def argument_array(value):
+    """Canonical bytes for an ndarray or an explicitly typed NumPy scalar."""
+    return value if isinstance(value, np.ndarray) else np.asarray(value)
+
+
+def validate_case(case, *, native=False):
     if not isinstance(case, TestCase) or not isinstance(case.name, str) or not case.name:
         raise Unsupported("make_cases() 必须返回具有唯一名称的 TestCase")
     if (not case.arguments or not case.outputs or len(set(case.outputs)) != len(case.outputs)
@@ -45,8 +53,14 @@ def validate_case(case):
     for pos,policy in case.output_comparisons.items():
         if pos not in case.outputs or not isinstance(policy,Comparison) or policy.mode not in {'bitwise','tolerance'} or not np.isfinite(policy.rtol) or not np.isfinite(policy.atol) or min(policy.rtol,policy.atol)<0:
             raise Unsupported('output_comparisons 的输出位置或策略非法')
-    for array in case.arguments:
-        if not isinstance(array,np.ndarray) or (array.dtype.kind not in "biuf" and array.dtype.name not in {"bfloat16", "float8_e4m3fn"}) or not array.flags.c_contiguous or array.size > 1_000_000:
+    for i, value in enumerate(case.arguments):
+        if native and isinstance(value, np.generic) and i not in (*case.outputs, *case.inouts):
+            array = argument_array(value)
+        elif isinstance(value, np.ndarray):
+            array = value
+        else:
+            raise Unsupported("参数必须为连续 NumPy 数组；仅真机允许显式 dtype 的 NumPy 标量")
+        if not isinstance(array,np.ndarray) or (array.dtype.kind not in "biuf" and array.dtype.name not in (NATIVE_FLOAT_DTYPES if native else {"bfloat16", "float8_e4m3fn"})) or not array.flags.c_contiguous or array.size > 1_000_000:
             raise Unsupported("参数必须为非 object 的连续数组且元素不超过 1000000")
     for position,expected in zip(case.outputs,case.expected):
         actual=case.arguments[position]
@@ -66,7 +80,7 @@ def compare(actual,expected,policy):
         equal=bit_equal
     else:
         # Do not allow inf-inf to count as a finite tolerance comparison.
-        if actual.dtype.kind=="f" or actual.dtype.name in {"bfloat16", "float8_e4m3fn"}:
+        if actual.dtype.kind=="f" or actual.dtype.name in NATIVE_FLOAT_DTYPES:
             a,b=actual.astype(np.float64),expected.astype(np.float64)
             with np.errstate(all="ignore"):
                 equal=(np.isfinite(a)&np.isfinite(b)&(np.abs(a-b)<=policy.atol+policy.rtol*np.abs(b)))|(np.isinf(a)&(a==b))
@@ -103,7 +117,10 @@ def cases_fingerprint(cases):
                     'symbols': case.symbols, 'comparison': asdict(case.comparison),
                     'output_comparisons': {k: asdict(v) for k, v in case.output_comparisons.items()}}
         digest.update(json.dumps(contract, sort_keys=True).encode())
-        for pos, array in enumerate(case.arguments):
+        for pos, value in enumerate(case.arguments):
+            array = argument_array(value)
+            if isinstance(value, np.generic):
+                digest.update(b'native-scalar:')
             digest.update(json.dumps([pos, list(array.shape), str(array.dtype)]).encode())
             if pos not in case.outputs or pos in case.inouts:
                 digest.update(array.tobytes())

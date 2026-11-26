@@ -215,3 +215,20 @@ def test_run_preserves_export_error_and_check_arguments(session, monkeypatch, tm
         return {"exit_code": 0, "tool_status": "ok"}
     monkeypatch.setattr(mcp_server, "_checked", checked)
     assert unwrap(session.dispatch(call("run_operator", **args)), 0)["capture"] == {"exit_code": 0}
+
+
+def test_native_mode_routes_explicitly_and_reports_mismatch_as_result(session, monkeypatch):
+    from tir_mlir_checker import mlir_native, native
+
+    def runner(adapter, out, **options):
+        assert adapter == "/adapter.py"
+        assert options["seed"] == 19 and options["tir_backend"] == "tvm"
+        return native.native_status(1, "mismatch")
+
+    monkeypatch.setattr(mlir_native, "run_native_pipeline", runner)
+    args = dict(adapter="/adapter.py", execution_mode="native", seed=19, tir_backend="tvm")
+    result = unwrap(session.dispatch(call("run_operator", **args)), 1)
+    assert result["semantic_conclusion"] == "native_counterexample"
+    unwrap(session.dispatch(call("run_operator", static_only=True, **args)), 2)
+    bad_mode = session.dispatch(call("run_operator", **{**args, "execution_mode": "qemu"}))
+    assert bad_mode["error"]["code"] == -32602
