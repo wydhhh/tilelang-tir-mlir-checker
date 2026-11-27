@@ -298,7 +298,7 @@ def test_paired_dynamic_signature_rejects_conflicting_contracts():
 
 def test_dynamic_abi_locates_editable_tilelang_build_from_source(monkeypatch, tmp_path):
     from importlib.machinery import ModuleSpec
-    from tir_mlir_checker import mlir_native_worker as worker
+    from tir_mlir_checker import tvm_frontend as worker
 
     repo = tmp_path / "source"
     package = repo / "tilelang"

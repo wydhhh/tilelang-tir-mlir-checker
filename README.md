@@ -31,15 +31,19 @@ tir-mlir-check show --trace ./trace --stage 03 --start 62 --end 68
 
 ### 离线冻结压力用例
 
-在主机现有的 CPU PyTorch 环境中生成冻结包。生成器只加载指定版本的 MutaKernel_v2 压力策略，不需要 CUDA 或 LLM。支持已审核入口签名的 `Where`、`MatmulF32`、`Sum`，不会为任意 Trace 推测参考公式。
+默认在 SG2044 本机，用已有的 CPU PyTorch 环境生成冻结包，再在同一台机器运行 `check`、`diagnose` 和 `show`。生成器只加载指定版本的 MutaKernel_v2 压力策略，不需要 CUDA 或 LLM。支持已审核入口签名的 `Where`、`MatmulF32`、`Sum`，不会为任意 Trace 推测参考公式。
 
 ```sh
-python tools/mutakernel_casegen.py --mutakernel-root /path/to/MutaKernel_v2 \
+# 仅准备源码，不下载 Git LFS 数据集，也不安装 MutaKernel_v2。
+GIT_LFS_SKIP_SMUDGE=1 git clone --no-checkout https://github.com/ZIYUANLI-star/MutaKernel_v2 /path/to/MutaKernel_v2
+GIT_LFS_SKIP_SMUDGE=1 git -C /path/to/MutaKernel_v2 checkout --detach 693e407893c0ffb66dc1fb4661dea6e02506be77
+export TIR_MLIR_MUTAKERNEL_ROOT=/path/to/MutaKernel_v2
+python tools/mutakernel_casegen.py \
   --operator Where --trace tests/fixtures/official_tir/where --seed 20261127 \
   --out /tmp/where-frozen
 ```
 
-把冻结包目录和对应 Trace 复制到 RV64 Linux 主机。包中的 `adapter.py` 直接提供 `make_cases(seed)`；数据已经冻结，执行时的种子不会重生成输入。加载器只使用标准库、NumPy，以及恢复低精度位型时所需的 `ml_dtypes`，不加载生成器、PyTorch 或 MutaKernel_v2。
+目标板无 PyTorch 时，也可在其他主机生成后把冻结包目录和对应 Trace 拷上板。`--mutakernel-root` 优先于环境变量；两者均省略时使用 Checker 同级的 `参考源码/MutaKernel_v2`。包中的 `adapter.py` 直接提供 `make_cases(seed)`；数据已经冻结，执行时的种子不会重生成输入。加载器只使用标准库、NumPy，以及恢复低精度位型时所需的 `ml_dtypes`，不加载生成器、PyTorch 或 MutaKernel_v2。
 
 ```sh
 tir-mlir-check check --trace /path/to/where-trace --case /path/to/where-frozen/adapter.py \
@@ -47,7 +51,7 @@ tir-mlir-check check --trace /path/to/where-trace --case /path/to/where-frozen/a
   --mlir-opt /path/to/bin/mlir-opt
 ```
 
-无 Torch 的执行环境需预先配置匹配 Trace 的独立 TVM 及其所需的 TileLang C++ 对象注册。若上游完整初始化会导入 Torch，不能在该环境走这一初始化路径；这里只检查已捕获的 Trace。官方后端不可用时仍报错。
+Torch 仅用于生成；`check` 的官方 TIR 子进程加载匹配 Trace 的独立 TVM 和 TileLang C++ 类型注册，不初始化 TileLang Python。官方后端不可用时仍报错。完整 TileLang 编译（`export` / `run`）的上游依赖另计。
 
 格式 v1 由 `cases.json`、`cases.npz` 和适配器组成。JSON 记录来源、种子、策略、参数、输出槽和比较规则；加载先核对 NPZ 的 SHA-256，禁用 pickle。BF16 以 `uint16` 保存原始位型。每包最多 32 条、合计 64 MiB、单数组最多 100 万元素；非 C 连续输入直接拒绝。
 

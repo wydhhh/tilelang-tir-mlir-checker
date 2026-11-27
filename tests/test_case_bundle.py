@@ -1,5 +1,6 @@
 import hashlib
 import json
+from pathlib import Path
 import runpy
 
 import numpy as np
@@ -95,3 +96,15 @@ def test_case_count_and_budget_limits(tmp_path, monkeypatch):
     monkeypatch.setattr(case_bundle, "_LIMIT", 20)
     with pytest.raises(InputError, match="64 MiB"):
         save_frozen_cases(tmp_path / "over", [sample()], metadata=META)
+
+
+def test_casegen_root_precedence(monkeypatch, tmp_path):
+    script = Path(__file__).resolve().parents[1] / "tools/mutakernel_casegen.py"
+    resolve_root = runpy.run_path(str(script))["_mutakernel_root"]
+    configured = tmp_path / "from-env"
+    explicit = tmp_path / "from-cli"
+    monkeypatch.setenv("TIR_MLIR_MUTAKERNEL_ROOT", str(configured))
+    assert resolve_root(None) == configured
+    assert resolve_root(explicit) == explicit
+    monkeypatch.delenv("TIR_MLIR_MUTAKERNEL_ROOT")
+    assert resolve_root(None) == script.parents[2] / "参考源码/MutaKernel_v2"

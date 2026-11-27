@@ -1,6 +1,7 @@
 """Host-only generator. The exported adapter does not import this script."""
 import argparse
 from hashlib import sha256
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -117,17 +118,25 @@ def build_cases(operator, seed, bank, torch):
     return cases, provenance
 
 
+def _mutakernel_root(explicit):
+    if explicit is not None:
+        return explicit.expanduser()
+    if configured := os.getenv("TIR_MLIR_MUTAKERNEL_ROOT"):
+        return Path(configured).expanduser()
+    return Path(__file__).resolve().parents[2] / "参考源码/MutaKernel_v2"
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mutakernel-root", type=Path,
-                        default=Path(__file__).resolve().parents[2] / "参考源码/MutaKernel_v2")
+                        help="源码目录；未指定时使用 TIR_MLIR_MUTAKERNEL_ROOT，再回退到参考源码目录")
     parser.add_argument("--operator", choices=SIGNATURES, required=True)
     parser.add_argument("--trace", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--seed", type=int, default=20261127)
     args = parser.parse_args()
     _verify_trace(args.trace, args.operator)
-    root = args.mutakernel_root.resolve(strict=True)
+    root = _mutakernel_root(args.mutakernel_root).resolve(strict=True)
     git = ["git", "-C", str(root)]
     commit = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
     if commit != PIN or subprocess.check_output(

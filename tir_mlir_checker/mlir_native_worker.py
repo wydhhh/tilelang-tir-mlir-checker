@@ -3,7 +3,6 @@ from __future__ import annotations
 
 from dataclasses import asdict
 import hashlib
-import importlib.util
 import json
 import os
 from pathlib import Path
@@ -164,70 +163,9 @@ def _verified_signature(ir, source):
     return Signature(name, tuple(specs)), constraints
 
 
-def _tilelang_paths():
-    """Find the fixed backend's dev/wheel paths without running its initializer."""
-    spec = importlib.util.find_spec("tilelang")
-    if spec is None or not spec.origin or not spec.submodule_search_locations:
-        return None, ()
-    # Editable installs may prepend a site-packages stub to __path__.
-    # TileLang's env.py derives the build root from its actual source file.
-    package = Path(spec.origin).resolve().parent
-    if (package / "3rdparty").is_dir():
-        return package / "3rdparty/tvm/python", (package / "lib",)
-    repo = package.parent
-    return repo / "3rdparty/tvm/python", (repo / "build/lib", repo / "build/tvm")
-
-
-def _import_tvm():
-    """Load standalone TVM without initializing the TileLang frontend."""
-    tvm_python, libraries = _tilelang_paths()
-    if tvm_python is not None:
-        if not os.environ.get("TVM_LIBRARY_PATH"):
-            paths = [str(path) for path in libraries if path.is_dir()]
-            if paths:
-                os.environ["TVM_LIBRARY_PATH"] = os.pathsep.join(paths)
-        python_paths = os.getenv("TVM_IMPORT_PYTHON_PATH") or str(tvm_python)
-    else:
-        python_paths = os.getenv("TVM_IMPORT_PYTHON_PATH", "")
-    for path in reversed(python_paths.split(os.pathsep)):
-        if path and Path(path).is_dir() and path not in sys.path:
-            sys.path.insert(0, path)
-    # TVM FFI optionally preloads Torch to work around a Windows DLL
-    # conflict. A shape-only Linux worker never shares tensors with Torch.
-    # Let the actual TVM implementation load, with that optional integration
-    # treated as unavailable for the duration of its import.
-    class NoTorch:
-        def find_spec(self, fullname, path=None, target=None):
-            if fullname.partition(".")[0] == "torch":
-                raise ModuleNotFoundError("Torch is not used by the native shape verifier", name=fullname)
-            return None
-
-    blocker = NoTorch()
-    sys.meta_path.insert(0, blocker)
-    try:
-        import tvm
-    finally:
-        sys.meta_path.remove(blocker)
-    return tvm
-
-
-def _register_tilelang_object_types():
-    """Register the C++ node types used by TileLang's serialized TVM objects."""
-    import ctypes
-
-    _, libraries = _tilelang_paths()
-    for path in libraries:
-        library = path / "libtilelang.so"
-        if library.is_file():
-            # The Python wrapper uses lazy loading, too. The handle only registers
-            # the installed backend's TVM types; it never loads the target kernel.
-            return ctypes.CDLL(str(library), mode=os.RTLD_LAZY | os.RTLD_LOCAL)
-    return None
-
-
 def _dynamic_contract(binding, name):
     from .dtypes import Unsupported
-    from .tvm_frontend import identity
+    from .tvm_frontend import identity, _import_tvm, _register_tilelang_object_types
 
     if not binding:
         raise Unsupported("动态 memref 需要已绑定 00 TIR 的对象快照以核对 shape 和 stride")
