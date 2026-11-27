@@ -1,7 +1,5 @@
 """Host-only generator. The exported adapter does not import this script."""
 import argparse
-from hashlib import sha256
-import os
 from pathlib import Path
 import re
 import subprocess
@@ -11,7 +9,8 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from tir_mlir_checker.case_bundle import save_frozen_cases
-from tir_mlir_checker.cases import Comparison, TestCase
+from tir_mlir_checker.cases import Comparison
+from tir_mlir_checker.stress import generate_stress_cases, mutakernel_root as _mutakernel_root
 from tir_mlir_checker.output import output_path
 from tir_mlir_checker.trace_io import InputError, STAGES, load_trace
 
@@ -73,67 +72,49 @@ def _reference(operator, inputs):
     return np.sum(inputs[0], axis=1, dtype=np.float64).astype(np.float32)
 
 
-def build_cases(operator, seed, bank, torch):
+def build_cases(operator, seed, root):
     base = _base(operator)
-    candidates = [("baseline", base)]
+    extra = []
     if operator == "Where":
+        # Explicit condition fixtures, independent of the upstream stress engine.
         for name, cond in (("cond_zero", np.zeros(35, dtype=np.uint8)),
                            ("cond_high_bit", np.full(35, 128, dtype=np.uint8))):
-            candidates.append((name, (cond, *base[1:])))
-        candidates.append(("signed_zero", (base[0], np.full(35, -0., dtype=np.float32),
-                                           np.zeros(35, dtype=np.float32))))
-    for i, policy in enumerate(POLICIES[operator]):
-        # Non-output, non-inout slots only. GEMM uses the reviewed A-only stress domain.
-        slots = (1, 2) if operator == "Where" else (0,)
-        for slot in slots:
-            policy_seed = int.from_bytes(sha256(f"{operator}:{seed}:{i}:{slot}".encode()).digest()[:8], "little")
-            stressed, = bank[policy]([torch.from_numpy(base[slot].copy())], policy_seed)
-            raw = stressed.detach().numpy()
-            if raw.dtype != base[slot].dtype or raw.shape != base[slot].shape or not raw.flags.c_contiguous:
-                raise InputError(f"{policy}: 策略改变了已审核的 shape/dtype/布局")
-            array = _domain(operator, policy, raw.copy())
-            if not np.isfinite(array).all():
-                raise InputError(f"{policy}: 超出已审核的有限值域")
-            args = list(base)
-            args[slot] = array
-            candidates.append((f"{policy}_arg{slot}", tuple(args)))
-    cases, provenance, seen = [], {}, set()
+            extra.append((name, (cond, *base[1:])))
+        extra.append(("signed_zero", (base[0], np.full(35, -0., dtype=np.float32),
+                                      np.zeros(35, dtype=np.float32))))
     policy = {"Where": Comparison(), "MatmulF32": Comparison("tolerance", rtol=1e-5, atol=1e-5),
               "Sum": Comparison("tolerance", rtol=1e-4, atol=1e-5, signed_zero_equal=True)}[operator]
-    for name, inputs in candidates:
-        key = tuple(a.tobytes() for a in inputs)
-        if key in seen:
-            continue
-        seen.add(key)
+
+    def constrain(policy, array):
+        array = _domain(operator, policy, array.copy())
+        if not np.isfinite(array).all():
+            raise InputError(f"{policy}: 超出已审核的有限值域")
+        return array
+
+    def reference(*inputs):
         expected = _reference(operator, inputs)
         if not np.isfinite(expected).all():
-            raise InputError(f"{operator}/{name}: 参考结果超出已审核的有限域")
-        cases.append(TestCase(name, (*inputs, np.zeros_like(expected)), (len(inputs),),
-                              (expected,), comparison=policy))
-        label, sep, slot = name.rpartition("_arg")
-        provenance[name] = label if sep and slot.isdigit() else name
-    return cases, provenance
+            raise InputError(f"{operator}: 参考结果超出已审核的有限域")
+        return expected
 
-
-def _mutakernel_root(explicit):
-    if explicit is not None:
-        return explicit.expanduser()
-    if configured := os.getenv("TIR_MLIR_MUTAKERNEL_ROOT"):
-        return Path(configured).expanduser()
-    return Path(__file__).resolve().parents[2] / "参考源码/MutaKernel_v2"
+    cases = generate_stress_cases(base, reference, seed=f"{operator}:{seed}", policies=POLICIES[operator],
+                                  mutable_slots=(1, 2) if operator == "Where" else (0,),
+                                  comparison=policy, domain_fn=constrain, extra_inputs=extra,
+                                  mutakernel_source=root)
+    return cases, {case.name: re.sub(r"_arg[0-9]+$", "", case.name) for case in cases}
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mutakernel-root", type=Path,
-                        help="源码目录；未指定时使用 TIR_MLIR_MUTAKERNEL_ROOT，再回退到参考源码目录")
+                        help="源码目录；未指定时使用 TIR_MLIR_MUTAKERNEL_ROOT，再回退到 third_party/MutaKernel_v2")
     parser.add_argument("--operator", choices=SIGNATURES, required=True)
     parser.add_argument("--trace", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--seed", type=int, default=20261127)
     args = parser.parse_args()
     _verify_trace(args.trace, args.operator)
-    root = _mutakernel_root(args.mutakernel_root).resolve(strict=True)
+    root = _mutakernel_root(args.mutakernel_root)
     out = output_path(args.out, trace=args.trace, adapter=root / "src/stress/policy_bank.py")
     try:
         commit = subprocess.check_output(
@@ -144,13 +125,7 @@ def main():
         commit = revision.strip() if not prefix else "unknown"
     except (OSError, subprocess.CalledProcessError):
         commit = "unknown"
-    sys.path.insert(0, str(root))
-    import torch
-    from src.stress import policy_bank
-
-    if not Path(policy_bank.__file__).resolve().is_relative_to(root):
-        raise InputError("加载了非指定仓库中的 MutaKernel 策略")
-    cases, provenance = build_cases(args.operator, args.seed, policy_bank.STRESS_POLICIES, torch)
+    cases, provenance = build_cases(args.operator, args.seed, root)
     save_frozen_cases(out, cases, metadata={"generator": "mutakernel_casegen",
                       "mutakernel_commit": commit, "operator": args.operator,
                       "seed": args.seed, "policies": provenance})
@@ -158,4 +133,8 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except InputError as exc:
+        print(exc, file=sys.stderr)
+        raise SystemExit(2) from exc

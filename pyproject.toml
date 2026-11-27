@@ -18,3 +18,6 @@ tir-mlir-check = "tir_mlir_checker.cli:main"
 
 [tool.setuptools]
 packages = ["tir_mlir_checker"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

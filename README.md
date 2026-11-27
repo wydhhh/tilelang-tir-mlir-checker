@@ -5,7 +5,10 @@
 `export` 和真机执行需要本机 RV64 Linux 及匹配的 TileLang/TVM、Buddy LLVM 工具链。已有 Trace 的文本观察和 `show` 可离线运行；显式选择官方后端时，本机还需安装匹配的绑定。请求的后端或工具链不可用时会明确报错，不切换执行路径。
 
 ```sh
-python -m pip install '.[execution]'
+git clone https://github.com/wyleeyuan/tilelang-tir-mlir-checker.git
+cd tilelang-tir-mlir-checker
+GIT_LFS_SKIP_SMUDGE=1 git submodule update --init third_party/MutaKernel_v2
+python -m pip install -e '.[execution]'
 ```
 
 | 命令 | 用途 |
@@ -36,15 +39,12 @@ tir-mlir-check show --trace ./trace --stage 03 --start 62 --end 68
 默认在 SG2044 本机，用已有的 CPU PyTorch 环境生成冻结包，再在同一台机器运行 `check`、`diagnose` 和 `show`。生成器读取本地 MutaKernel_v2 压力策略，并记录可查到的 Git 提交，不需要 CUDA 或 LLM。支持已审核入口签名的 `Where`、`MatmulF32`、`Sum`，不会为任意 Trace 推测参考公式。
 
 ```sh
-# 仅准备源码，不下载 Git LFS 数据集，也不安装 MutaKernel_v2。
-GIT_LFS_SKIP_SMUDGE=1 git clone https://github.com/ZIYUANLI-star/MutaKernel_v2 /path/to/MutaKernel_v2
-export TIR_MLIR_MUTAKERNEL_ROOT=/path/to/MutaKernel_v2
 python tools/mutakernel_casegen.py \
   --operator Where --trace tests/fixtures/official_tir/where --seed 20261127 \
   --out /tmp/where-frozen
 ```
 
-目标板无 PyTorch 时，也可在其他主机生成后把冻结包目录和对应 Trace 拷上板。`--mutakernel-root` 优先于环境变量；两者均省略时使用 Checker 同级的 `参考源码/MutaKernel_v2`。包中的 `adapter.py` 直接提供 `make_cases(seed)`；数据已经冻结，执行时的种子不会重生成输入。加载器只使用标准库、NumPy，以及恢复低精度位型时所需的 `ml_dtypes`，不加载生成器、PyTorch 或 MutaKernel_v2。
+目标板无 PyTorch 时，也可在其他主机生成后把冻结包目录和对应 Trace 拷上板。`--mutakernel-root` 优先于环境变量；两者均省略时使用仓库的 `third_party/MutaKernel_v2`。Python 生成入口为 `tir_mlir_checker.stress.generate_stress_cases()`；它使用同一套上游策略，需要 CPU PyTorch，缺少依赖时会直接报错。包中的 `adapter.py` 直接提供 `make_cases(seed)`；数据已经冻结，执行时的种子不会重生成输入。加载器只使用标准库、NumPy，以及恢复低精度位型时所需的 `ml_dtypes`，不加载生成器、PyTorch 或 MutaKernel_v2。
 
 ```sh
 tir-mlir-check check --trace /path/to/where-trace --case /path/to/where-frozen/adapter.py \

@@ -2,6 +2,10 @@
 # Run outputs and research archives belong outside this checkout.
 /*
 !/.gitignore
+!/.gitmodules
+!/third_party/
+/third_party/*
+!/third_party/MutaKernel_v2
 !/.gitattributes
 !/MANIFEST.in
 !/pyproject.toml

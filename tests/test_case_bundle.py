@@ -106,4 +106,4 @@ def test_casegen_root_precedence(monkeypatch, tmp_path):
     assert resolve_root(None) == configured
     assert resolve_root(explicit) == explicit
     monkeypatch.delenv("TIR_MLIR_MUTAKERNEL_ROOT")
-    assert resolve_root(None) == script.parents[2] / "参考源码/MutaKernel_v2"
+    assert resolve_root(None) == (script.parents[1] / "third_party/MutaKernel_v2").resolve()
