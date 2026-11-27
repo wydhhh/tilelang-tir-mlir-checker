@@ -167,6 +167,10 @@ def _execute_stage(work, request, timeout):
                                                "cases_fingerprint", "library", "outputs")}
             ran = _isolated(work / "run", {**runtime, "action": "run",
                            "verified_abi": compiled["verified_abi"]}, timeout, deadline=deadline)
+        if ran.get("active_kernel_case") is not None and ran.get("failure_kind") in {"signal", "timeout"}:
+            ran.update(kernel_failure={"case": ran["active_kernel_case"], "kind": ran["failure_kind"],
+                                       "signal": ran.get("signal"), "probe": ran.get("active_kernel_probe")},
+                       executed=True)
         result.update({k: v for k, v in ran.items() if k not in ("artifacts", "wall_seconds")})
         result["run_worker_seconds"] = ran.get("wall_seconds")
         result["artifacts"] = {**compiled["artifacts"], **ran["artifacts"],

@@ -72,7 +72,7 @@ def _reference(operator, inputs):
     return np.sum(inputs[0], axis=1, dtype=np.float64).astype(np.float32)
 
 
-def build_cases(operator, seed, root):
+def build_cases(operator, seed, root, metadata):
     base = _base(operator)
     extra = []
     if operator == "Where":
@@ -92,15 +92,12 @@ def build_cases(operator, seed, root):
         return array
 
     def reference(*inputs):
-        expected = _reference(operator, inputs)
-        if not np.isfinite(expected).all():
-            raise InputError(f"{operator}: 参考结果超出已审核的有限域")
-        return expected
+        return _reference(operator, inputs)
 
     cases = generate_stress_cases(base, reference, seed=f"{operator}:{seed}", policies=POLICIES[operator],
                                   mutable_slots=(1, 2) if operator == "Where" else (0,),
                                   comparison=policy, domain_fn=constrain, extra_inputs=extra,
-                                  mutakernel_source=root)
+                                  mutakernel_source=root, metadata=metadata)
     return cases, {case.name: re.sub(r"_arg[0-9]+$", "", case.name) for case in cases}
 
 
@@ -125,10 +122,11 @@ def main():
         commit = revision.strip() if not prefix else "unknown"
     except (OSError, subprocess.CalledProcessError):
         commit = "unknown"
-    cases, provenance = build_cases(args.operator, args.seed, root)
+    metadata = {}
+    cases, provenance = build_cases(args.operator, args.seed, root, metadata)
     save_frozen_cases(out, cases, metadata={"generator": "mutakernel_casegen",
                       "mutakernel_commit": commit, "operator": args.operator,
-                      "seed": args.seed, "policies": provenance})
+                      "seed": args.seed, "policies": provenance, **metadata})
     print(f"{args.operator}: {len(cases)} frozen cases → {args.out}")
 
 

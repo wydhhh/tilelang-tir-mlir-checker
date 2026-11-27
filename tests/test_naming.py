@@ -10,6 +10,7 @@ from unittest.mock import patch
 import zipfile
 
 from tir_mlir_checker import check
+from tir_mlir_checker.output import MARKER
 from tir_mlir_checker.cli import main
 from tir_mlir_checker.naming import identify_operator, validate_operator_name
 from tir_mlir_checker.trace_io import InputError
@@ -26,7 +27,7 @@ class NamingTests(unittest.TestCase):
             self.assertEqual(r['operator']['name_source'], 'explicit')
             self.assertTrue(any(r['operator']['ir_functions'].values()))
             self.assertEqual({p.name for p in out.iterdir()},
-                             {'选择算子 自动检查记录.md', '选择算子 检查证据.zip'})
+                             {MARKER, '选择算子 自动检查记录.md', '选择算子 检查证据.zip'})
             report = Path(r['artifacts']['report']).read_text()
             self.assertEqual(report.splitlines()[0], '# 选择算子 自动检查记录')
             self.assertIn('(<选择算子 检查证据.zip>)', report)
@@ -74,5 +75,5 @@ class NamingTests(unittest.TestCase):
                     response = json.loads(stream.getvalue())
                     self.assertEqual(Path(response['artifacts']['report']).parent, out)
                     self.assertEqual({p.name for p in out.iterdir()},
-                                     {'trace', 'Where 自动检查记录.md', 'Where 检查证据.zip'})
+                                     {MARKER, 'trace', 'Where 自动检查记录.md', 'Where 检查证据.zip'})
                     (out / 'old').touch()

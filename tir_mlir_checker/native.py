@@ -74,7 +74,7 @@ def _compare_cases(host, make_cases, seed, output):
     return compare_cases(host, cases, seed, output)
 
 
-def compare_cases(host, cases, seed, output):
+def compare_cases(host, cases, seed, output, *, track_call=None):
     from .cases import cases_fingerprint, compare
     from .trace_io import InputError
     import numpy as np
@@ -90,21 +90,47 @@ def compare_cases(host, cases, seed, output):
     tests, arrays = [], {}
     elapsed = {}
     for number, case in enumerate(cases):
-        # Pass every buffer explicitly, including initialized outputs/inouts.
-        # The kernel must not mutate the adapter's cases or reference arrays.
-        args = tuple(a.copy(order="C") if isinstance(a, np.ndarray) else a for a in case.arguments)
-        for pos in case.outputs:
-            if pos not in case.inouts:
-                # Output-only placeholders can be np.empty(). Make the
-                # initial bytes reproducible without claiming write coverage.
-                args[pos].reshape(-1).view(np.uint8).fill(0 if args[pos].dtype.kind == "b" else 0xA5)
-        start = time.perf_counter()
-        host(*args)
-        elapsed[case.name] = round((time.perf_counter() - start) * 1000, 6)
+        bool_outputs = {pos for pos in case.outputs if pos not in case.inouts
+                        and case.arguments[pos].dtype.kind == "b"}
+
+        call_seconds = 0
+
+        def invoke(bool_byte):
+            nonlocal call_seconds
+            args = tuple(a.copy(order="C") if isinstance(a, np.ndarray) else a for a in case.arguments)
+            for pos in case.outputs:
+                if pos not in case.inouts:
+                    args[pos].reshape(-1).view(np.uint8).fill(bool_byte if pos in bool_outputs else 0xA5)
+            if track_call:
+                track_call(case.name, bool_byte)
+            start = time.perf_counter()
+            host(*args)
+            call_seconds += time.perf_counter() - start
+            if track_call:
+                track_call(None, None)
+            return args
+
+        args = invoke(0)
+        alternate = invoke(1) if bool_outputs else None
+        elapsed[case.name] = round(call_seconds * 1000, 6)
         for pos, expected in zip(case.outputs, case.expected):
             actual = args[pos]
-            stats = compare(actual, expected, case.output_comparisons.get(pos, case.comparison))
+            policy = case.output_comparisons.get(pos, case.comparison)
             key = f"case{number}_arg{pos}"
+            if pos in bool_outputs and alternate is not None and actual.shape == expected.shape and actual.dtype == expected.dtype:
+                # Preserve observations from both invocations. Report a failing
+                # byte wherever either invocation disagrees with the reference.
+                other = alternate[pos]
+                if other.shape == expected.shape and other.dtype == expected.dtype:
+                    arrays[key + "_probe00"] = actual
+                    arrays[key + "_probe01"] = other
+                    equal = (actual.view(np.uint8) == expected.view(np.uint8)
+                             if pos in bool_outputs and policy.mode == "bitwise" else actual == expected)
+                    actual = actual.copy()
+                    np.copyto(actual, other, where=equal)
+                else:
+                    actual = other
+            stats = compare(actual, expected, policy)
             arrays[key + "_actual"] = actual
             arrays[key + "_expected"] = expected
             tests.append({"case": case.name, "output": pos, "array_key": key, **stats})
@@ -123,7 +149,7 @@ def compare_cases(host, cases, seed, output):
     result = native_status(1 if failed else 0)
     result.update(seed=seed, cases_fingerprint=fingerprint, tests=tests,
                   call_ms=elapsed, execution_ms=round(sum(elapsed.values()), 6),
-                  output_only_initial_byte={"bool": "0x00", "other": "0xa5"},
+                  output_only_initial_byte={"bool": ["0x00", "0x01"], "other": "0xa5"},
                   summary={"cases": len(cases), "matched_cases": len(cases) - len(failed_cases),
                            "elements": sum(t["elements"] for t in tests),
                            "bitwise_equal_elements": sum(t["bitwise_equal_elements"] for t in tests),
@@ -131,7 +157,7 @@ def compare_cases(host, cases, seed, output):
     if failed:
         first = failed[0]
         result["diagnostics"] = [f"真机输出与参考不符：{first['case']}，参数 {first['output']}，"
-                                 f"首个差异位置 {first['first_difference']['index']}"]
+                                 f"{first.get('first_difference', {}).get('index', first.get('reason', '未知差异'))}"]
     return result
 
 

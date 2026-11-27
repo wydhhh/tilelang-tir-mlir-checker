@@ -21,8 +21,16 @@ def output_path(out_dir, *, trace=None, adapter=None):
     return out
 
 
+MARKER = ".tir-mlir-check-output"
+
+
 def reset_output(out):
     """Replace a validated output directory with an empty one."""
-    if out.exists():
+    out = output_path(out)
+    if out.exists() and any(out.iterdir()):
+        marker = out / MARKER
+        if marker.is_symlink() or not marker.is_file():
+            raise InputError(f"拒绝覆盖非工具输出的非空目录：{out}")
         shutil.rmtree(out)
-    out.mkdir(parents=True)
+    out.mkdir(parents=True, exist_ok=True)
+    (out / MARKER).touch()

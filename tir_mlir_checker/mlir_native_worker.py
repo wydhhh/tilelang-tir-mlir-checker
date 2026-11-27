@@ -443,7 +443,10 @@ def run_stage(request):
     started = time.perf_counter()
     host = HostLibrary(library, Signature.from_record(abi["signature"]))
     load_seconds = time.perf_counter() - started
-    result = compare_cases(host, cases, request["seed"], Path(request["outputs"]))
+    def track(case, probe):
+        _write_json(Path("progress.json"), {"active_kernel_case": case, "active_kernel_probe": probe})
+
+    result = compare_cases(host, cases, request["seed"], Path(request["outputs"]), track_call=track)
     return {**result, "load_seconds": round(load_seconds, 6),
             "binary_sha256": abi["binary_sha256"], "runtime_framework_imports": _framework_imports()}
 
@@ -492,6 +495,7 @@ def _build(request, source, signature, lowering):
     if not _rv64_elf(image):
         raise RuntimeError("链接产物未通过 RV64 ELF64 ET_DYN 校验")
     progress = {"compile_seconds": round(time.perf_counter() - started, 6), "elf_verified": True,
+                "clang_opt_level": f"-O{opt}",
                 "binary": {"filename": library.name, "sha256": hashlib.sha256(image).hexdigest(),
                            "entry": signature.name, "format": "ELF64 RISC-V ET_DYN"},
                 "pipeline": {"structural": pre, "llvm_conversion": lowering.LLVM_PASSES},

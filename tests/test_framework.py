@@ -12,6 +12,7 @@ from subprocess import CompletedProcess, TimeoutExpired
 from unittest.mock import patch
 
 from tir_mlir_checker import check
+from tir_mlir_checker.output import MARKER
 from tir_mlir_checker.cli import main
 from tir_mlir_checker.trace_io import InputError, STAGES, excerpt
 
@@ -148,7 +149,7 @@ class FrameworkTests(unittest.TestCase):
     def test_reports_are_two_files_and_machine_payload_is_recoverable(self):
         out = self.temp / "result"
         result = check(BATCH / "Where", out_dir=out)
-        self.assertEqual({p.name for p in out.iterdir()}, {Path(result["artifacts"]["report"]).name, Path(result["artifacts"]["evidence"]).name})
+        self.assertEqual({p.name for p in out.iterdir()}, {MARKER, Path(result["artifacts"]["report"]).name, Path(result["artifacts"]["evidence"]).name})
         with zipfile.ZipFile(result["artifacts"]["evidence"]) as archive:
             self.assertIsNone(archive.testzip())
             saved = json.loads(archive.read("result.json"))

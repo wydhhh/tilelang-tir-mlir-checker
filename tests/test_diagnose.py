@@ -136,3 +136,83 @@ def test_non_riscv_diagnosis_is_explicit_unsupported(tmp_path, monkeypatch):
     result = diagnostic.diagnose(WHERE, __file__, out)
     assert result["exit_code"] == 4 and result["diagnosis_status"] == "unsupported"
     assert (out / "diagnosis.json").is_file()
+
+
+@pytest.mark.parametrize("failure", ["shape", "internal", "signal"])
+def test_fault_reports_survive_incomplete_counterexample(tmp_path, monkeypatch, failure):
+
+    def execute(trace, adapter, work, **kwargs):
+        if failure == "internal":
+            raise RuntimeError("injected controller error")
+        work.mkdir()
+        for stage in STAGES[3:]:
+            (work / f"{stage}.mlir").write_bytes((WHERE / f"{stage}.mlir").read_bytes())
+        args = (np.zeros(1, dtype=np.int32),)
+        fp = write_cases(work / "inputs", [Case("c", args, (0,), args)])
+        native_failure = {"exit_code": 1, "tests": [{"case": "c", "output": 0,
+                                                     "match": False, "reason": "shape/dtype mismatch"}]}
+        if failure == "signal":
+            native_failure = {"exit_code": 3, "kernel_failure": {"case": "c", "kind": "signal",
+                                                                 "signal": "SIGSEGV", "probe": 0}}
+        code = native_failure["exit_code"]
+        return {"exit_code": code, "tool_status": "mismatch" if code == 1 else "tool_error",
+                "diagnostics": [], "artifacts": {}, "cases_fingerprint": fp, "case_bundle": str(work / "inputs"),
+                "stages": {"03_native": {"exit_code": 0}, "04_native": native_failure}}
+
+    def evaluator(out, trace, native, failed, point, passes, seed, timeout):
+        return lambda n: ("module {}", {"status": "mismatch" if n else "match",
+                                         "exit_code": native["exit_code"] if n else 0})
+
+    monkeypatch.setattr(diagnostic, "execute_mlir", execute)
+    monkeypatch.setattr(diagnostic, "_prefix_evaluator", evaluator)
+    out = tmp_path / "out"
+    result = diagnostic.diagnose(WHERE, "case.py", out, passes="cse")
+    assert result["diagnosis_status"] == {"internal": "tool_error", "shape": "counterexample",
+                                         "signal": "kernel_failure"}[failure]
+    if failure != "internal":
+        assert result["pass_bisect"]["culprit_pass"] == "cse"
+    assert result["final_native"]["status"] == "not_checked"
+    assert (out / "diagnosis.json").is_file()
+    assert (out / "diagnosis.md").is_file()
+
+
+def test_affine_atomic_slice_and_truncation():
+    text = """module {
+  func.func @main(%out: memref<1xi32>) {
+    %local = memref.alloca() : memref<1xi32>
+    %c = arith.constant 1 : i32
+    affine.store %c, %local[0] : memref<1xi32>
+    %v = affine.load %local[0] : memref<1xi32>
+    %i = arith.constant 0 : index
+    %old = memref.atomic_rmw addi %v, %out[%i] : (i32, memref<1xi32>) -> i32
+    memref.store %c, %out[%i] : memref<1xi32> loc("test.mlir":9:3)
+    return
+  }
+}"""
+    details = {}
+    ops = diagnostic.backward_slice_mlir(text, 0, details=details)
+    assert {"affine.load", "affine.store", "memref.atomic_rmw"} <= {o["op"] for o in ops}
+    store = next(o for o in ops if o["op"] == "memref.store")
+    assert store["loc"] == 'loc("test.mlir":9:3)' and store["lowering_hint"]["tir"] == "tir.BufferStore"
+    assert not details["slice_truncated"]
+    diagnostic.backward_slice_mlir(text, 0, max_ops=1, details=details)
+    assert details["slice_truncated"]
+
+
+def test_prefix_accepts_same_coordinate_with_different_wrong_value(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    work = tmp_path / "native"
+    work.mkdir()
+    (work / f"{STAGES[3]}.mlir").write_text("module {}")
+    x = np.zeros(1, dtype=np.int32)
+    case = Case("c", (x,), (0,), (x,))
+    point = dict(case="c", output_arg_index=0, index=[0], actual={"value": "2"}, expected={"value": "0"})
+    monkeypatch.setattr(diagnostic, "_run_prefix", lambda a, b, *args: (b.write_text("module {}"), {"returncode": 0})[1])
+    monkeypatch.setattr(diagnostic, "_execute_stage", lambda *a: {
+        "exit_code": 1, "artifacts": {"result": "native.json"}, "tests": [{
+            "case": "c", "output": 0, "match": False,
+            "first_difference": {**point, "actual": {"value": "1"}}}]})
+    run = diagnostic._prefix_evaluator(tmp_path, SimpleNamespace(metadata={}), {"toolchain": {"mlir-opt": "opt"}},
+                                       case, point, ("cse",), 0, 1)
+    assert run(1)[1]["status"] == "mismatch"

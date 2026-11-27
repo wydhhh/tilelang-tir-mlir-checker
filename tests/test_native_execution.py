@@ -166,3 +166,22 @@ def test_sg2044_native_add_one(tmp_path):
     assert "ir_check" not in result
     assert result["official_verification"]["tir_verification"]["status"] == "passed"
     assert result["official_verification"]["mlir_python_verification"]["status"] == "passed"
+
+
+@pytest.mark.parametrize("writes,expected_code", [(False, 1), (True, 0)])
+def test_bool_double_sentinel_detects_unwritten_false(tmp_path, writes, expected_code):
+    class BoolHost:
+        def _prepare_args(self, output):
+            pass
+
+        def __call__(self, output):
+            if writes:
+                output[:] = False
+
+    output = np.zeros(2, dtype=np.bool_)
+    case = OperatorCase("false", (output,), (0,), (output.copy(),))
+    result = native.compare_cases(BoolHost(), [case], 0, tmp_path / "out.npz")
+    assert result["exit_code"] == expected_code
+    if not writes:
+        assert result["tests"][0]["first_difference"]["index"] == [0]
+        assert result["tests"][0]["first_difference"]["actual"]["value"] == "True"
