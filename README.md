@@ -13,13 +13,15 @@ python -m pip install '.[execution]'
 | `export --adapter ADAPTER --out TRACE` | 执行真实编译，保存 00–04 原始文本及 `manifest.json`。 |
 | `run --adapter ADAPTER --out RUN` | 导出并对照 `03_native`、`04_native`、`final_native`。加 `--static-only` 时仍编译导出，但不执行产物。 |
 | `check --trace TRACE [--case CASE] [--out REPORT]` | 有 `--case` 时独立编译执行 03/04；省略时仅做静态检查和所请求的官方结构校验。 |
-| `show --trace TRACE --stage 03 --start 62 --end 68` | 校验 Trace 后返回带原始行号的闭区间文本。 |
+| `show --trace TRACE --stage 03 --start 62 --end 68` | 读取当前阶段文件，返回带行号的闭区间文本。 |
 
 ```sh
 tir-mlir-check check --trace ./trace --case ./reference_cases.py --out ./check-result \
   --tir-backend tvm --mlir-backend official --mlir-opt /path/to/bin/mlir-opt
 tir-mlir-check show --trace ./trace --stage 03 --start 62 --end 68
 ```
+
+可直接编辑阶段 IR 再跑 `check`、`diagnose` 或 `show`；`manifest.json` 只提供可选元数据，无需更新旧指纹。重用 `--out` 会替换目录内容，请使用专用输出目录，避免与输入 Trace 重叠或包含适配器。
 
 `run` 和 `check` 可通过 `--timeout`、`--seed` 控制隔离子进程预算和用例种子。需要不同的官方前端 Python 时可传 `--ir-python`；单独配置 TVM 用 `--tir-python`。原生工具链可通过 `--llvm-root`、`--mlir-translate`、`--clang` 指定。命令的完整选项见 `--help`。
 
@@ -31,12 +33,11 @@ tir-mlir-check show --trace ./trace --stage 03 --start 62 --end 68
 
 ### 离线冻结压力用例
 
-默认在 SG2044 本机，用已有的 CPU PyTorch 环境生成冻结包，再在同一台机器运行 `check`、`diagnose` 和 `show`。生成器只加载指定版本的 MutaKernel_v2 压力策略，不需要 CUDA 或 LLM。支持已审核入口签名的 `Where`、`MatmulF32`、`Sum`，不会为任意 Trace 推测参考公式。
+默认在 SG2044 本机，用已有的 CPU PyTorch 环境生成冻结包，再在同一台机器运行 `check`、`diagnose` 和 `show`。生成器读取本地 MutaKernel_v2 压力策略，并记录可查到的 Git 提交，不需要 CUDA 或 LLM。支持已审核入口签名的 `Where`、`MatmulF32`、`Sum`，不会为任意 Trace 推测参考公式。
 
 ```sh
 # 仅准备源码，不下载 Git LFS 数据集，也不安装 MutaKernel_v2。
-GIT_LFS_SKIP_SMUDGE=1 git clone --no-checkout https://github.com/ZIYUANLI-star/MutaKernel_v2 /path/to/MutaKernel_v2
-GIT_LFS_SKIP_SMUDGE=1 git -C /path/to/MutaKernel_v2 checkout --detach 693e407893c0ffb66dc1fb4661dea6e02506be77
+GIT_LFS_SKIP_SMUDGE=1 git clone https://github.com/ZIYUANLI-star/MutaKernel_v2 /path/to/MutaKernel_v2
 export TIR_MLIR_MUTAKERNEL_ROOT=/path/to/MutaKernel_v2
 python tools/mutakernel_casegen.py \
   --operator Where --trace tests/fixtures/official_tir/where --seed 20261127 \
@@ -53,9 +54,9 @@ tir-mlir-check check --trace /path/to/where-trace --case /path/to/where-frozen/a
 
 Torch 仅用于生成；`check` 的官方 TIR 子进程加载匹配 Trace 的独立 TVM 和 TileLang C++ 类型注册，不初始化 TileLang Python。官方后端不可用时仍报错。完整 TileLang 编译（`export` / `run`）的上游依赖另计。
 
-格式 v1 由 `cases.json`、`cases.npz` 和适配器组成。JSON 记录来源、种子、策略、参数、输出槽和比较规则；加载先核对 NPZ 的 SHA-256，禁用 pickle。BF16 以 `uint16` 保存原始位型。每包最多 32 条、合计 64 MiB、单数组最多 100 万元素；非 C 连续输入直接拒绝。
+格式 v1 由 `cases.json`、`cases.npz` 和适配器组成。JSON 记录来源、种子、策略、参数、输出槽和比较规则；加载禁用 pickle。BF16 和 FP8 分别以 `uint16` 和 `uint8` 保存原始位型。每包最多 32 条、合计 64 MiB、单数组最多 100 万元素；非 C 连续输入直接拒绝。
 
 生成器只变异只读入槽，每条用例独立重算 NumPy 参考。为限定有限值域，`near_overflow` 探针取正幅度并对 Matmul、Sum 分别缩放 (2^{-5})、(2^{-6})；消去探针另外保留符号，并使用 1/32 网格限制归约顺序的舍入影响。比较仍沿用对应参考用例的规则，两阶段各自与参考比对。
 
 真机检出数值差异后，运行 `tir-mlir-check diagnose --trace TRACE --case CASE.py --out NEW_DIR`。退出码沿用 `check`：0 无差异、1 检出差异（含无法定位 Pass）、2 输入错误、3 工具故障、4 不支持。
-`diagnosis.json` / `diagnosis.md` 记录首个反例、阶段和静态切片；只有 03 通过且 04 失败才尝试 Pass 前缀复跑（可用 `--passes` 指定），并在证据一致时导出前后 IR 与 diff。Pass 结论只覆盖该反例和指定序列。
+`diagnosis.json` / `diagnosis.md` 记录首个反例、阶段和静态切片；只有 03 通过且 04 失败才尝试 Pass 前缀复跑（可用 `--passes` 指定），并在证据一致时导出前后 IR 与 diff。Pass 结论只覆盖该反例和实测的相邻前缀；二分假定前缀结果单调，不扫描其他跃迁。

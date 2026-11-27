@@ -14,6 +14,7 @@ import sys
 import time
 
 from .native import native_status
+from .output import output_path, reset_output
 from .trace_io import InputError, STAGES, load_trace
 
 
@@ -189,17 +190,13 @@ def execute_mlir(trace_dir, case, out_dir, *, stages=MLIR_STAGES, seed=0, timeou
         raise InputError("真机模式需要存在的测试适配文件 case（包含 make_cases(seed)）")
     case = Path(case).expanduser().resolve()
     group = load_trace(trace_dir)
-    if not group.metadata_source or any("sha256" not in s["verified_fields"] for s in group.stages):
-        raise InputError("真机模式要求五阶段均有 manifest SHA-256，并全部通过校验")
-    out = Path(out_dir).expanduser().resolve()
-    if out.is_relative_to(group.root) or out.exists():
-        raise InputError("真机输出必须是 Trace 之外的新目录")
+    out = output_path(out_dir, trace=group.root, adapter=case)
     tools, reason = _environment(mlir_opt=mlir_opt, mlir_translate=mlir_translate, clang=clang, llvm_root=llvm_root)
     if reason:
         return native_status(4, reason)
 
     started = time.perf_counter()
-    out.mkdir(parents=True, exist_ok=False)
+    reset_output(out)
     packet = out / "inputs"
     manifest = [s for s in group.stages if s["id"] in stages]
     adapter_sha = _sha(case)
@@ -275,12 +272,14 @@ def _finish_request(native, checked, out):
 
 def check_native_trace(trace, out, *, case, timeout, native_tools=None, **options):
     from . import _inspect
-    from .report import validate_report_dir
 
-    out = validate_report_dir(out, trace)
+    out = output_path(out, trace=trace, adapter=case)
     checked = _inspect(trace, timeout=timeout, **{k: v for k, v in options.items() if k != "seed"})
     if checked["exit_code"] == 2:
         return checked
+    if not case or not Path(case).expanduser().is_file():
+        raise InputError("真机模式需要存在的测试适配文件 case（包含 make_cases(seed)）")
+    reset_output(out)
     native = execute_mlir(trace, case, out / "mlir-native", seed=options.get("seed", 0),
                           timeout=timeout, mlir_opt=options.get("mlir_opt"), **(native_tools or {}))
     return _finish_request(native, checked, out)
@@ -290,9 +289,7 @@ def run_native_pipeline(adapter, out, *, timeout, native_tools=None, **options):
     from . import _inspect
     from .capture import export_trace
 
-    out = Path(out).expanduser().resolve()
-    if out.exists():
-        raise InputError("运行目录必须不存在")
+    out = output_path(out, adapter=adapter)
     if not Path(adapter).expanduser().is_file():
         raise InputError(f"适配文件不存在：{adapter}")
     _validate_timeout(timeout)
@@ -302,6 +299,7 @@ def run_native_pipeline(adapter, out, *, timeout, native_tools=None, **options):
     _, reason = _environment(mlir_opt=options.get("mlir_opt"), **(native_tools or {}))
     if reason:
         return native_status(4, reason)
+    reset_output(out)
     capture = export_trace(adapter, trace, timeout=timeout, native_seed=options.get("seed", 0))
     if capture["exit_code"] != 0:
         return capture

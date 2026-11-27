@@ -40,13 +40,15 @@ def test_non_riscv_and_missing_tool_do_not_fall_back(monkeypatch, tmp_path):
     assert result["exit_code"] == 4 and "找不到 mlir-opt" in result["diagnostics"][0]
 
 
-def test_manifest_hash_required_before_execution(tmp_path):
+def test_edited_or_manifestless_trace_reaches_native_host_check(tmp_path, monkeypatch):
     trace = tmp_path / "trace"
     shutil.copytree(WHERE, trace)
     path = trace / "03_mlir_linalg.mlir"
     path.write_text(path.read_text() + "\n")
-    with pytest.raises(InputError, match="sha256"):
-        native.execute_mlir(trace, ADAPTER, tmp_path / "out")
+    monkeypatch.setattr(platform, "machine", lambda: "x86_64")
+    assert native.execute_mlir(trace, ADAPTER, tmp_path / "out")["exit_code"] == 4
+    (trace / "manifest.json").unlink()
+    assert native.execute_mlir(trace, ADAPTER, tmp_path / "out")["exit_code"] == 4
 
 
 @pytest.mark.parametrize("failure", [signal.SIGSEGV, signal.SIGILL, signal.SIGABRT, "timeout"])

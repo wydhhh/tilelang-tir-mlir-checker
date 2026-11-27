@@ -55,7 +55,7 @@ def _read_manifest(path, zipped=False):
         raise InputError(f"无法读取清单 {path}：{exc}") from exc
 
 
-def _metadata(root):
+def _read_metadata(root):
     direct = root / "manifest.json"
     if direct.exists():
         manifest = _read_manifest(direct)
@@ -79,6 +79,14 @@ def _metadata(root):
     return {}, root, None, None
 
 
+def _metadata(root):
+    # Historical manifests are useful when readable, but never gate IR text.
+    try:
+        return _read_metadata(root)
+    except InputError:
+        return {}, root, None, None
+
+
 def _stage_index(entry):
     if not isinstance(entry, dict):
         raise InputError("阶段清单条目必须为对象")
@@ -92,38 +100,35 @@ def _stage_index(entry):
     return index
 
 
-def load_trace(trace_dir):
+def load_trace(trace_dir, *, only_stage=None):
     root = Path(trace_dir).expanduser().resolve()
     if not root.is_dir():
         raise InputError(f"Trace 目录不存在：{root}")
     metadata, base, source, run_id = _metadata(root)
     entries = metadata.get("stages")
     indexed = {}
-    if source is not None:
-        if not isinstance(entries, list):
-            raise InputError("manifest 缺少 stages 列表")
-        for entry in entries:
-            index = _stage_index(entry)
-            if index in indexed:
-                raise InputError(f"阶段重复：{STAGES[index]}")
-            indexed[index] = entry
-        if len(indexed) != 5:
-            raise InputError("manifest 必须包含且仅包含五个阶段")
+    for entry in entries if isinstance(entries, list) else ():
+        try:
+            indexed.setdefault(_stage_index(entry), entry)
+        except InputError:
+            continue
     stages, text = [], {}
     for index, stage in enumerate(STAGES):
+        if only_stage is not None and stage != only_stage:
+            continue
         meta = indexed.get(index, {})
-        if source is None:
-            candidates = [root / (stage + ext) for ext in
-                          ((".tir", ".tvmscript") if index < 3 else (".mlir",))]
-            existing = [p for p in candidates if p.is_file()]
-            if len(existing) != 1:
-                raise InputError(f"阶段缺失或同名文件有歧义：{stage}")
-            path = existing[0].resolve()
-        else:
-            relative = meta.get("file")
-            if not isinstance(relative, str) or Path(relative).is_absolute():
-                raise InputError(f"阶段必须使用相对路径：{stage}")
-            path = (base / relative).resolve()
+        candidates = [root / (stage + ext) for ext in
+                      ((".tir", ".tvmscript") if index < 3 else (".mlir",))]
+        relative = meta.get("file")
+        declared = None
+        if isinstance(relative, str) and not Path(relative).is_absolute():
+            candidate = (base / relative).resolve()
+            if candidate.is_relative_to(root) and candidate.is_file():
+                declared = candidate
+        existing = list(dict.fromkeys(p.resolve() for p in candidates if p.is_file()))
+        if declared is None and len(existing) != 1:
+            raise InputError(f"阶段缺失或同名文件有歧义：{stage}")
+        path = declared or existing[0]
         if not path.is_relative_to(root):
             raise InputError(f"阶段路径越出所选算子目录：{path}")
         try:
@@ -135,55 +140,44 @@ def load_trace(trace_dir):
             raise InputError(f"阶段为空：{stage}")
         actual = {"sha256": hashlib.sha256(raw).hexdigest(),
                   "bytes": len(raw), "lines": len(value.splitlines())}
-        verified = []
-        for field, observed in actual.items():
-            if field not in meta:
-                continue
-            expected = meta[field]
-            if type(expected) is not type(observed) or expected != observed:
-                raise InputError(f"{stage} 的 {field} 校验失败：记录 {expected}，实际 {observed}")
-            verified.append(field)
         stages.append({"id": stage, "kind": "tir" if index < 3 else "mlir",
-                       "file": str(path), **actual, "verified_fields": verified,
-                       "origin": meta.get("origin", meta.get("producer"))})
+                       "file": str(path), **actual, "origin": meta.get("origin", meta.get("producer"))})
         text[stage] = value
-    objects = metadata.get('tir_objects', {})
-    if not isinstance(metadata.get('mlir_environment',{}),dict):
-        raise InputError('mlir_environment 必须为对象')
-    if not isinstance(objects, dict) or any(s not in STAGES[:3] for s in objects):
-        raise InputError('tir_objects 必须按 00/01/02 完整阶段 ID 索引')
-    for stage, entry in objects.items():
-        if not isinstance(entry, dict) or not isinstance(entry.get('file'), str):
-            raise InputError(f'{stage}: TIR 对象记录格式无效')
-        relative = Path(entry['file'])
-        path = (root / relative).resolve()
-        if relative.is_absolute() or not path.is_relative_to(root) or path == root:
-            raise InputError(f'{stage}: TIR 对象路径越界')
-        # Object sidecars may never overwrite a stage, the manifest or adapter.
-        if relative.name != stage + '_object.json' or len(relative.parts) != 1:
-            raise InputError(f'{stage}: 对象文件名须为 {stage}_object.json')
-        try:
-            raw = path.read_bytes()
-        except OSError as exc:
-            raise InputError(f'{stage}: TIR 对象不可读：{exc}') from exc
-        if len(raw) > 32 * 1024 * 1024 or hashlib.sha256(raw).hexdigest() != entry.get('sha256'):
-            raise InputError(f'{stage}: TIR 对象大小/sha256 校验失败')
-        if entry.get('text_sha256') != stages[STAGES.index(stage)]['sha256']:
-            raise InputError(f'{stage}: TIR 对象绑定的文本指纹不一致')
-        if not isinstance(entry.get('tvm',{}),dict):
-            raise InputError(f'{stage}: TIR 对象 TVM 身份无效')
+    if only_stage is None:
+        objects = metadata.pop("tir_objects", {})
+        current = {record["id"]: record["sha256"] for record in stages[:3]}
+        bound = {}
+        for stage, entry in objects.items() if isinstance(objects, dict) else ():
+            if (stage not in current or not isinstance(entry, dict)
+                    or entry.get("file") != stage + "_object.json"
+                    or entry.get("text_sha256") != current[stage]
+                    or not isinstance(entry.get("tvm", {}), dict)):
+                continue
+            path = (root / entry["file"]).resolve()
+            if not path.is_relative_to(root):
+                continue
+            try:
+                digest = hashlib.sha256(path.read_bytes()).hexdigest()
+            except OSError:
+                continue
+            if digest == entry.get("sha256"):
+                bound[stage] = entry
+        if bound:
+            metadata["tir_objects"] = bound
+        if not isinstance(metadata.get("mlir_environment", {}), dict):
+            metadata.pop("mlir_environment")
     return TraceGroup(root, metadata, source, run_id, stages, text)
 
 
 def excerpt(trace_dir, stage, start=1, end=80):
-    """Return original, integrity-checked lines for Agent follow-up."""
+    """Return current on-disk lines for Agent follow-up."""
     if not 1 <= start <= end or end - start >= 400:
         raise InputError("行号须为正且 start<=end，每次最多读取 400 行")
     if str(stage) not in {"00", "01", "02", "03", "04"}:
         raise InputError("stage 必须为 00、01、02、03 或 04")
-    group = load_trace(trace_dir)
     key = STAGES[int(stage)]
-    record = group.stages[int(stage)]
+    group = load_trace(trace_dir, only_stage=key)
+    record = group.stages[0]
     lines = group.text[key].splitlines()
     if start > len(lines):
         raise InputError(f"起始行超过文件总行数 {len(lines)}")

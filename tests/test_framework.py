@@ -47,36 +47,33 @@ class FrameworkTests(unittest.TestCase):
                 self.assertEqual(result["tool_status"], "ok")
                 self.assertEqual(result["semantic_conclusion"], "not_established")
                 self.assertEqual(len(result["input"]["stages"]), 5)
-                self.assertTrue(all(set(s["verified_fields"]) == {"sha256", "bytes", "lines"}
-                                    for s in result["input"]["stages"]))
+                self.assertTrue(all(len(s["sha256"]) == 64 for s in result["input"]["stages"]))
                 self.assertEqual(set(result["facts"]), set(STAGES))
                 self.assertFalse(result["historical_execution"]["executed_in_this_check"])
 
-    def test_tamper_is_input_error_not_semantic_mismatch(self):
+    def test_edit_mlir_with_unchanged_manifest(self):
         target = self.copy_group()
-        path = target / "02_tir_optimized.tvmscript"
-        path.write_bytes(path.read_bytes() + b"\n# changed\n")
+        path = target / "03_mlir_linalg.mlir"
+        manifest = (target / "manifest.json").read_bytes()
+        path.write_text("// edited locally\n" + path.read_text())
         result = check(target)
-        self.assertEqual(result["exit_code"], 2)
-        self.assertEqual(result["facts"], {})
-        self.assertEqual(result["summary"]["mismatch"], 0)
+        self.assertEqual(result["exit_code"], 0)
+        shown = excerpt(target, "03", 1, 1)
+        self.assertEqual(shown["lines"], [{"line": 1, "text": "// edited locally"}])
+        self.assertEqual(shown["sha256"], hashlib.sha256(path.read_bytes()).hexdigest())
+        self.assertEqual((target / "manifest.json").read_bytes(), manifest)
 
     def test_missing_stage(self):
         target = self.copy_group()
         (target / "03_mlir_linalg.mlir").unlink()
         self.assertEqual(check(target)["tool_status"], "input_error")
 
-    def test_duplicate_stage(self):
+    def test_stage_hint_cannot_read_outside_trace(self):
         target = self.copy_group()
-        self.change_manifest(target, lambda m: m["stages"].append(dict(m["stages"][0])))
+        (target / "00_tir_initial.tvmscript").unlink()
+        self.change_manifest(target, lambda m: m["stages"][0].update(file="../outside.tir"))
+        (self.temp / "outside.tir").write_text("outside")
         self.assertEqual(check(target)["tool_status"], "input_error")
-
-    def test_cannot_read_another_groups_file(self):
-        target = self.copy_group()
-        self.change_manifest(target, lambda m: m["stages"][0].update(file="../other/00.tir"))
-        result = check(target)
-        self.assertEqual(result["tool_status"], "input_error")
-        self.assertIn("越出", result["diagnostics"][0])
 
     def test_broken_batch_zip_is_not_silently_ignored(self):
         target = self.temp / "Where"
@@ -91,18 +88,17 @@ class FrameworkTests(unittest.TestCase):
             archive.writestr("manifest.json", json.dumps({"schema_version": 1, "groups": []}))
         self.assertEqual(check(target)["tool_status"], "input_error")
 
-    def test_missing_manifest_is_unverified(self):
+    def test_manifest_is_optional_even_if_invalid(self):
         target = self.copy_group()
-        (target / "manifest.json").unlink()
-        result = check(target)
-        self.assertEqual(result["tool_status"], "ok")
-        item = next(c for c in result["checks"] if c["id"] == "I1-integrity")
-        self.assertEqual(item["status"], "uncertain")
+        manifest = target / "manifest.json"
+        manifest.unlink()
+        self.assertEqual(check(target)["tool_status"], "ok")
+        manifest.write_text("{ invalid JSON")
+        self.assertEqual(check(target)["tool_status"], "ok")
 
-    def test_unknown_schema_is_input_error(self):
-        target = self.copy_group()
-        self.change_manifest(target, lambda m: m.update(schema_version=2))
-        self.assertEqual(check(target)["tool_status"], "input_error")
+    def test_show_only_requires_requested_stage(self):
+        (self.temp / "03_mlir_linalg.mlir").write_text("module {}\n")
+        self.assertEqual(excerpt(self.temp, "03", 1, 1)["lines"][0]["text"], "module {}")
 
     def test_requested_verifier_missing_is_unsupported(self):
         result = check(BATCH / "Where", mlir_opt=str(self.temp / "missing-mlir-opt"))
@@ -161,25 +157,22 @@ class FrameworkTests(unittest.TestCase):
         self.assertEqual(facts, result["facts"])
         self.assertIn("## 3. 问题定位与原始 IR", Path(result["artifacts"]["report"]).read_text())
 
-    def test_reports_do_not_overwrite_or_write_into_trace(self):
+    def test_reports_do_not_overlap_trace(self):
         target = self.copy_group()
         for out in [target / "report", self.temp]:
             with self.subTest(out=out), self.assertRaises(InputError):
                 check(target, out_dir=out)
         self.assertFalse((target / "report").exists())
 
-    def test_formula_mutation_with_fresh_hash_remains_unproved(self):
+    def test_formula_mutation_remains_unproved(self):
         target = self.copy_group()
         path = target / "02_tir_optimized.tvmscript"
         source = path.read_text()
         self.assertIn("x[", source)
-        # A real semantic change after refreshing integrity metadata must not be
+        # A real semantic change must not be
         # described as verified semantics by this framework's local observations.
         source = source.replace("x[", "x[0 * ", 1)
         path.write_text(source)
-        raw = path.read_bytes()
-        self.change_manifest(target, lambda m: m["stages"][2].update(
-            sha256=hashlib.sha256(raw).hexdigest(), bytes=len(raw), lines=len(source.splitlines())))
         result = check(target)
         self.assertEqual(result["tool_status"], "ok")
         self.assertEqual(result["semantic_conclusion"], "not_established")

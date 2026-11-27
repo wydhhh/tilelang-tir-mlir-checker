@@ -10,19 +10,18 @@ import sys
 import tempfile
 import zipfile
 
+from .output import output_path, reset_output
 from .trace_io import InputError, load_trace
 
 
 def export_trace(adapter, out_dir, *, timeout=600, native_seed=None):
     adapter = Path(adapter).expanduser().resolve()
-    out = Path(out_dir).expanduser().resolve()
+    out = output_path(out_dir, adapter=adapter)
     if not adapter.is_file():
         raise InputError(f"适配文件不存在：{adapter}")
-    if out.exists():
-        raise InputError("导出目录必须不存在，避免混用 Trace")
     if not 1 <= timeout <= 3600:
         raise InputError("timeout 必须为 1..3600")
-    out.mkdir(parents=True)
+    reset_output(out)
     with tempfile.TemporaryDirectory(prefix="checker-capture-") as temp:
         work = Path(temp)
         request = work / "request.json"

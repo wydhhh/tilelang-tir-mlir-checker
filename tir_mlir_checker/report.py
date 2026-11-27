@@ -6,17 +6,8 @@ import zipfile
 
 from .diagnostics import agent_diagnostics, diagnostic_text
 from .naming import artifact_names, identify_operator
+from .output import output_path, reset_output
 from .trace_io import InputError
-
-
-def validate_report_dir(out_dir, trace_dir, *, allow_capture=False):
-    out, root = (Path(p).expanduser().resolve() for p in (out_dir, trace_dir))
-    if out.is_relative_to(root):
-        raise InputError("报告目录不得位于输入 Trace 目录中")
-    if out.exists() and not (allow_capture and out == root.parent and
-                             root.name == 'trace' and set(out.iterdir()) == {root}):
-        raise InputError(f"报告目录已存在，请选择新的目录：{out}")
-    return out
 
 
 def render_report(result):
@@ -80,9 +71,12 @@ def _trace_evidence(result, archive):
     archive.writestr("trace/manifest.json", json.dumps(manifest, ensure_ascii=False))
 
 
-def write_report(result, out_dir, *, native_run=False):
-    out = (Path(out_dir).resolve() if native_run else
-           validate_report_dir(out_dir, result["input"]["root"], allow_capture=True))
+def write_report(result, out_dir, *, native_run=False, prepared=False):
+    if native_run or prepared:
+        out = Path(out_dir).resolve()
+    else:
+        out = output_path(out_dir, trace=result["input"]["root"])
+        reset_output(out)
     result['operator'] = result.get('operator') or identify_operator(result)
     names = artifact_names(result['operator']['name'])
     result['report_naming'] = {'final_report': names['final_report'], 'final_title': names['final_report'][:-3]}

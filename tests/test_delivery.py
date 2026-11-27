@@ -39,7 +39,7 @@ class DeliveryTests(unittest.TestCase):
             self.assertTrue((p / "trace/采集证据.zip").exists())
             self.assertFalse((p / "trace/manifest.json").exists())
 
-    def test_export_refuses_overwrite(self):
+    def test_export_does_not_delete_input_adapter(self):
         with tempfile.TemporaryDirectory() as temp:
             p = Path(temp); a = p / "a.py"; a.write_text("")
             with self.assertRaises(InputError):
@@ -55,15 +55,17 @@ class DeliveryTests(unittest.TestCase):
     def test_run_preserves_real_export_and_checks_same_trace(self):
         with tempfile.TemporaryDirectory() as temp:
             out=Path(temp).resolve()/'run'
+            adapter = out.parent / "operator.py"
+            adapter.touch()
             captured={'exit_code':0,'tool_status':'ok','ir':[]}
             with patch('tir_mlir_checker.capture.export_trace',return_value=captured) as export, \
-                 patch('tir_mlir_checker.cli.check',return_value={'exit_code':0}) as check, \
+                 patch('tir_mlir_checker._inspect',return_value={'exit_code':0}) as inspect, \
+                 patch('tir_mlir_checker.report.write_report') as write_report, \
                  patch('tir_mlir_checker.cli._response',return_value={'tool_status':'ok','exit_code':0}), \
                  contextlib.redirect_stdout(io.StringIO()) as stdout:
-                code=main(['run','--adapter','operator.py','--out',str(out),'--static-only'])
+                code=main(['run','--adapter',str(adapter),'--out',str(out),'--static-only'])
             self.assertEqual(code,0)
-            export.assert_called_once_with('operator.py',out/'trace',timeout=600)
-            self.assertEqual(check.call_args.args,(out/'trace',))
-            self.assertEqual(check.call_args.kwargs['out_dir'],out)
-            self.assertNotIn('case', check.call_args.kwargs)
+            export.assert_called_once_with(str(adapter),out/'trace',timeout=600)
+            self.assertEqual(inspect.call_args.args, (out/'trace',))
+            write_report.assert_called_once_with({'exit_code': 0}, out, prepared=True)
             self.assertEqual(json.loads(stdout.getvalue())['capture'],captured)

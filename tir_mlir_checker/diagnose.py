@@ -12,6 +12,7 @@ import subprocess
 import time
 
 from .mlir_native import _execute_stage, _validate_timeout, _write_json, execute_mlir
+from .output import output_path, reset_output
 from .trace_io import InputError, STAGES, load_trace
 
 # TileLang 57c548cc, libgen.py::_PRE_LOW_PRECISION_LEGALIZATION_PASSES.
@@ -216,7 +217,7 @@ def _changes(before, after):
 
 
 def bisect_mlir_passes(passes, evaluate, out):
-    """Bisect, then certify monotonicity for this case across the supplied prefixes.
+    """Bisect to a witnessed adjacent transition, assuming monotonic prefix behavior.
 
     evaluate(n) returns (IR text, evidence dict with status match/mismatch/error).
     """
@@ -252,9 +253,6 @@ def bisect_mlir_passes(passes, evaluate, out):
             hi = mid
         else:
             return inconclusive(f"前缀 {mid} 无法完成真机验证")
-    for n in range(len(passes) + 1):
-        if probe(n, "certify") != ("match" if n < hi else "mismatch"):
-            return inconclusive(f"前缀 {n} 未验证出唯一的通过→失败跃迁")
     before, after = probes[lo][0], probes[hi][0]
     paths = {name: out / file for name, file in (("before_pass", "before_pass.mlir"),
              ("after_pass", "after_pass.mlir"), ("pass_diff", "pass_diff.patch"))}
@@ -264,7 +262,7 @@ def bisect_mlir_passes(passes, evaluate, out):
         before.splitlines(), after.splitlines(), "before_pass.mlir", "after_pass.mlir", lineterm="")) + "\n",
         encoding="utf-8")
     return {**result, "bisect_status": "localized", "culprit_pass": passes[hi - 1],
-            "culprit_pass_index": hi, "changed_ops": _changes(before, after),
+            "culprit_pass_index": hi, "scope": "已实测相邻前缀；未检查是否存在其他跃迁。", "changed_ops": _changes(before, after),
             "artifacts": {k: str(v) for k, v in paths.items()}}
 
 
@@ -357,7 +355,7 @@ def _write_diagnosis(result, out):
     bisect = result["pass_bisect"]
     lines += ["", f"Pass 二分：`{bisect['bisect_status']}`。{bisect.get('reason', '')}"]
     if bisect.get("culprit_pass"):
-        lines.append(f"本用例首次复现差异的 Pass：`{bisect['culprit_pass']}`。"
+        lines.append(f"二分命中的通过→失败 Pass：`{bisect['culprit_pass']}`。"
                      "见 [IR Diff](pass_diff.patch)。")
     if result["backward_slice"]:
         lines += ["", "静态反向切片（候选 OP，按原始行号排序）：", "",
@@ -374,10 +372,8 @@ def diagnose(trace_dir, case, out_dir, *, passes=None, seed=0, timeout=120, **to
     passes = parse_passes(passes)
     _validate_timeout(timeout)
     trace = load_trace(trace_dir)
-    out = Path(out_dir).expanduser().resolve()
-    if out.exists() or out.is_relative_to(trace.root):
-        raise InputError("诊断输出必须是 Trace 之外的新目录")
-    out.mkdir(parents=True, exist_ok=False)
+    out = output_path(out_dir, trace=trace.root, adapter=case)
+    reset_output(out)
     result = {"schema_version": 1, "failing_stage": None, "attribution": None,
               "first_counterexample": None, "backward_slice": [], "slice_source": None,
               "pass_bisect": {"bisect_status": "not_run"}, "tools": {"mlir_reduce_available": False}}

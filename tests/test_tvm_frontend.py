@@ -13,7 +13,7 @@ from pathlib import Path
 
 from tests.support.timeouts import regression_timeout
 from tir_mlir_checker import check
-from tir_mlir_checker.trace_io import STAGES, InputError, load_trace
+from tir_mlir_checker.trace_io import STAGES, load_trace
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = ROOT/'tests/fixtures/official_tir'
@@ -28,27 +28,26 @@ class OfficialInputTests(unittest.TestCase):
         shutil.copytree(FIXTURES/'where',self.root/'trace')
         self.trace = self.root/'trace'
 
-    def test_object_tampering_is_input_error(self):
+    def test_invalid_object_is_excluded_from_evidence(self):
         file = self.trace/(STAGES[0]+'_object.json')
         file.write_bytes(file.read_bytes()+b' ')
-        self.assertEqual(check(self.trace)['tool_status'],'input_error')
+        result = check(self.trace)
+        self.assertEqual(result['tool_status'], 'ok')
+        self.assertNotIn(STAGES[0], result['input']['metadata']['tir_objects'])
 
-    def test_text_and_object_must_remain_bound(self):
+    def test_edited_tir_does_not_reuse_old_object(self):
         file = self.trace/(STAGES[0]+'.tir')
         file.write_text(file.read_text()+'\n')
-        manifest = json.loads((self.trace/'manifest.json').read_text())
-        record = manifest['stages'][0]
-        raw = file.read_bytes()
-        record.update(sha256=hashlib.sha256(raw).hexdigest(),bytes=len(raw),lines=len(raw.splitlines()))
-        (self.trace/'manifest.json').write_text(json.dumps(manifest))
-        self.assertEqual(check(self.trace)['tool_status'],'input_error')
+        result = check(self.trace)
+        self.assertEqual(result['tool_status'], 'ok')
+        self.assertNotIn(STAGES[0], result['input']['metadata']['tir_objects'])
 
     def test_object_cannot_escape_or_collide(self):
         manifest = json.loads((self.trace/'manifest.json').read_text())
         for name in ('../outside.json','manifest.json',STAGES[0]+'.tir'):
             manifest['tir_objects'][STAGES[0]]['file'] = name
             (self.trace/'manifest.json').write_text(json.dumps(manifest))
-            with self.assertRaises(InputError): load_trace(self.trace)
+            self.assertNotIn(STAGES[0], load_trace(self.trace).metadata["tir_objects"])
 
     def test_bad_python_configuration_is_not_a_counterexample(self):
         result = check(self.trace,tir_backend='tvm',tir_python=str(self.root/'absent-python'))

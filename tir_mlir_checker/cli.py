@@ -19,11 +19,11 @@ def main(argv=None):
     inspect = commands.add_parser("check", help="检查已有 Trace；提供用例时执行 03/04 真机对照")
     for command in (export, pipeline):
         command.add_argument("--adapter", required=True, help="包含 make_kernel() 的本地适配器")
-        command.add_argument("--out", required=True, help="新的输出目录")
+        command.add_argument("--out", required=True, help="输出目录（可覆盖）")
     export.add_argument("--timeout", type=int, default=600)
     pipeline.add_argument("--static-only", action="store_true", help="仅导出并做静态与所选官方校验")
     inspect.add_argument("--trace", required=True)
-    inspect.add_argument("--out", help="新的报告目录；省略时使用系统临时目录")
+    inspect.add_argument("--out", help="报告目录（可覆盖）；省略时使用系统临时目录")
     inspect.add_argument("--case", help="可信本地适配器中的 make_cases(seed)；省略则仅作结构检查")
     for command, seconds in ((pipeline, 600), (inspect, 120)):
         command.add_argument("--operator", help="报告显示的算子名")
@@ -46,7 +46,7 @@ def main(argv=None):
     diagnose.add_argument("--timeout", type=int, default=120, help="每个隔离步骤的超时秒数（1–3600）")
     for flag in ("mlir-opt", "mlir-translate", "clang", "llvm-root"):
         diagnose.add_argument("--" + flag)
-    show = commands.add_parser("show", help="校验 Trace 并按原始行号返回 IR")
+    show = commands.add_parser("show", help="按当前文件行号返回 IR")
     show.add_argument("--trace", required=True)
     show.add_argument("--stage", required=True, choices=["00", "01", "02", "03", "04"])
     show.add_argument("--start", type=int, default=1)
@@ -83,17 +83,23 @@ def main(argv=None):
                                            timeout=args.timeout, **options, **tools))
             elif args.static_only:
                 from .capture import export_trace
-                from .report import validate_report_dir
+                from . import _inspect
+                from .output import output_path, reset_output
+                from .report import write_report
 
                 if tools:
                     raise InputError("--static-only 不使用原生编译工具链参数")
-                out = Path(args.out).expanduser().resolve()
+                out = output_path(args.out, adapter=args.adapter)
+                if not Path(args.adapter).expanduser().is_file():
+                    raise InputError(f"适配文件不存在：{args.adapter}")
                 trace = out / "trace"
-                validate_report_dir(out, trace)
+                reset_output(out)
                 capture = export_trace(args.adapter, trace, timeout=args.timeout)
                 response = capture
                 if capture["exit_code"] == 0:
-                    response = _response(check(trace, out_dir=out, timeout=args.timeout, **options))
+                    checked = _inspect(trace, timeout=args.timeout, **{k: v for k, v in options.items() if k != "seed"})
+                    write_report(checked, out, prepared=True)
+                    response = _response(checked)
                     response["capture"] = capture
             else:
                 from .mlir_native import run_native_pipeline

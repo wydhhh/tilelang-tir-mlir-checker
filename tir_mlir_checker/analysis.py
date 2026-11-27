@@ -233,12 +233,7 @@ def analyze(trace_dir, *, mlir_opt=None, timeout=120, tir_backend='ast', tir_pyt
             "comparisons": group.metadata.get("comparisons"),
         }
         records = {stage["id"]: stage for stage in group.stages}
-        verified = all(set(stage["verified_fields"]) == {"bytes", "lines", "sha256"}
-                       for stage in group.stages)
         result["checks"].append(_check("I0-files", "match", "五阶段文件可读且非空", "已读取五份 UTF-8 阶段文本。"))
-        result["checks"].append(_check("I1-integrity", "match" if verified else "uncertain",
-            "对照已有清单的文件完整性", "五阶段字节数、行数与 SHA-256 均符合清单；清单本身不是独立来源认证。"
-            if verified else "缺少清单或部分校验字段，只记录实际指纹，不能宣称完整性已核验。"))
         for index, stage in enumerate(STAGES):
             facts = tir_facts(group.text[stage]) if index < 3 else mlir_facts(group.text[stage])
             result["facts"][stage] = {"file": records[stage]["file"], **facts}

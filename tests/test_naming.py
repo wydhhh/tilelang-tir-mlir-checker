@@ -37,8 +37,9 @@ class NamingTests(unittest.TestCase):
                 self.assertEqual(saved['artifacts'], r['artifacts'])
                 self.assertEqual(saved['operator'], r['operator'])
                 self.assertEqual(saved['findings'], r['findings'])
-            with self.assertRaises(InputError):
-                check(TRACE, out_dir=out, operator_name='选择算子')
+            again = check(TRACE, out_dir=out, operator_name='选择算子')
+            self.assertEqual(again['exit_code'], 0)
+            self.assertEqual(again['artifacts'], r['artifacts'])
 
     def test_identity_fallbacks_do_not_strip_ir_names(self):
         r = {'input': {'root': '/tmp/fallback', 'metadata': {'name': 'from_manifest'}},
@@ -54,21 +55,24 @@ class NamingTests(unittest.TestCase):
             with self.subTest(name=name), self.assertRaises(InputError):
                 validate_operator_name(name)
 
-    def test_run_writes_operator_artifacts_next_to_trace_and_refuses_repeat(self):
+    def test_static_run_overwrites_previous_output_and_reports_next_to_trace(self):
         with tempfile.TemporaryDirectory() as temp:
-            out = Path(temp).resolve()/'Where'/'run01'
+            out = Path(temp).resolve() / 'run01'
+            adapter = out.parent / 'adapter.py'
+            adapter.touch()
+
             def fake_export(adapter, dest, timeout):
                 shutil.copytree(TRACE, dest)
                 return {'tool_status': 'ok', 'exit_code': 0, 'ir': []}
-            # Compilation is mocked; check, report writing and CLI JSON are real.
-            with patch('tir_mlir_checker.capture.export_trace', side_effect=fake_export), \
-                    contextlib.redirect_stdout(io.StringIO()) as stream:
-                code = main(['run', '--adapter', 'unused.py', '--out', str(out),
-                             '--operator', 'Where', '--static-only'])
-            self.assertEqual(code, 0)
-            response = json.loads(stream.getvalue())
-            self.assertEqual(Path(response['artifacts']['report']).parent, out)
-            self.assertEqual({p.name for p in out.iterdir()},
-                             {'trace', 'Where 自动检查记录.md', 'Where 检查证据.zip'})
-            with contextlib.redirect_stdout(io.StringIO()):
-                self.assertEqual(main(['run', '--adapter', 'unused.py', '--out', str(out)]), 2)
+
+            with patch('tir_mlir_checker.capture.export_trace', side_effect=fake_export):
+                for _ in range(2):
+                    with contextlib.redirect_stdout(io.StringIO()) as stream:
+                        code = main(['run', '--adapter', str(adapter), '--out', str(out),
+                                     '--operator', 'Where', '--static-only'])
+                    self.assertEqual(code, 0)
+                    response = json.loads(stream.getvalue())
+                    self.assertEqual(Path(response['artifacts']['report']).parent, out)
+                    self.assertEqual({p.name for p in out.iterdir()},
+                                     {'trace', 'Where 自动检查记录.md', 'Where 检查证据.zip'})
+                    (out / 'old').touch()

@@ -12,9 +12,9 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from tir_mlir_checker.case_bundle import save_frozen_cases
 from tir_mlir_checker.cases import Comparison, TestCase
+from tir_mlir_checker.output import output_path
 from tir_mlir_checker.trace_io import InputError, STAGES, load_trace
 
-PIN = "693e407893c0ffb66dc1fb4661dea6e02506be77"
 WHERE = ("35xi8", "35xf32", "35xf32", "35xf32")
 GEMM = ("5x16xf32", "16x7xf32", "5x7xf32")
 SUM = ("2x33xf32", "2xf32")
@@ -28,9 +28,6 @@ POLICIES = {
 
 def _verify_trace(path, operator):
     trace = load_trace(path)
-    for record in trace.stages:
-        if set(record["verified_fields"]) != {"sha256", "bytes", "lines"}:
-            raise InputError("生成器需要五阶段指纹完整的真实 Trace")
     name, signature = SIGNATURES[operator]
     for stage in STAGES[3:]:
         entries = re.findall(r"\bfunc\.func\s+@([\w.$]+)\(([^\n()]*)\)", trace.text[stage])
@@ -137,12 +134,16 @@ def main():
     args = parser.parse_args()
     _verify_trace(args.trace, args.operator)
     root = _mutakernel_root(args.mutakernel_root).resolve(strict=True)
-    git = ["git", "-C", str(root)]
-    commit = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
-    if commit != PIN or subprocess.check_output(
-        [*git, "status", "--porcelain", "--", "src"], text=True
-    ).strip():
-        raise InputError(f"生成器要求未修改的 MutaKernel_v2 {PIN}")
+    out = output_path(args.out, trace=args.trace, adapter=root / "src/stress/policy_bank.py")
+    try:
+        commit = subprocess.check_output(
+            ["git", "-C", str(root), "rev-parse", "--show-prefix", "HEAD"],
+            stderr=subprocess.DEVNULL, text=True)
+        # A plain source copy inside another Git project is not a checkout.
+        prefix, _, revision = commit.partition("\n")
+        commit = revision.strip() if not prefix else "unknown"
+    except (OSError, subprocess.CalledProcessError):
+        commit = "unknown"
     sys.path.insert(0, str(root))
     import torch
     from src.stress import policy_bank
@@ -150,7 +151,7 @@ def main():
     if not Path(policy_bank.__file__).resolve().is_relative_to(root):
         raise InputError("加载了非指定仓库中的 MutaKernel 策略")
     cases, provenance = build_cases(args.operator, args.seed, policy_bank.STRESS_POLICIES, torch)
-    save_frozen_cases(args.out, cases, metadata={"generator": "mutakernel_casegen",
+    save_frozen_cases(out, cases, metadata={"generator": "mutakernel_casegen",
                       "mutakernel_commit": commit, "operator": args.operator,
                       "seed": args.seed, "policies": provenance})
     print(f"{args.operator}: {len(cases)} frozen cases → {args.out}")
