@@ -37,6 +37,15 @@ def main(argv=None):
         command.add_argument("--mlir-translate", help="原生构建用 mlir-translate")
         command.add_argument("--clang", help="原生构建用 clang")
         command.add_argument("--llvm-root", help="原生构建的工具链及运行库根目录")
+    diagnose = commands.add_parser("diagnose", help="真机反例定位：阶段、Pass 前缀与反向 SSA 切片",
+                                   description="0 无差异；1 检出差异；2 输入错误；3 工具故障；4 不支持。")
+    for flag in ("trace", "case", "out"):
+        diagnose.add_argument("--" + flag, required=True)
+    diagnose.add_argument("--passes", help="逗号分隔的顶层 Pass 序列")
+    diagnose.add_argument("--seed", type=int, default=0)
+    diagnose.add_argument("--timeout", type=int, default=120, help="每个隔离步骤的超时秒数（1–3600）")
+    for flag in ("mlir-opt", "mlir-translate", "clang", "llvm-root"):
+        diagnose.add_argument("--" + flag)
     show = commands.add_parser("show", help="校验 Trace 并按原始行号返回 IR")
     show.add_argument("--trace", required=True)
     show.add_argument("--stage", required=True, choices=["00", "01", "02", "03", "04"])
@@ -46,6 +55,12 @@ def main(argv=None):
     try:
         if args.command == "show":
             response = {**excerpt(args.trace, args.stage, args.start, args.end), "exit_code": 0}
+        elif args.command == "diagnose":
+            from .diagnose import diagnose as diagnose_trace
+
+            response = diagnose_trace(args.trace, args.case, args.out, passes=args.passes,
+                                      seed=args.seed, timeout=args.timeout, mlir_opt=args.mlir_opt,
+                                      mlir_translate=args.mlir_translate, clang=args.clang, llvm_root=args.llvm_root)
         elif args.command == "export":
             from .capture import export_trace
 

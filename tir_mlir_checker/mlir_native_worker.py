@@ -516,14 +516,17 @@ def _build(request, source, signature, lowering):
 
     tools = request["tools"]
     started = time.perf_counter()
+    opt = [tools["mlir-opt"]]
+    if request.get("deterministic"):
+        opt.append("--mlir-disable-threading")
     pre = LOOPS if request["stage"] == STAGES[3] else ()
     if pre:
-        source = _command([tools["mlir-opt"], _pipeline(pre), request["source"]])
+        source = _command([*opt, _pipeline(pre), request["source"]])
         Path("structural.mlir").write_text(source, encoding="utf-8")
     source = lowering._legalize_low_precision_conversions_for_riscv(source)
     source = lowering._legalize_unsupported_math_ops_for_riscv(source)
     Path("legalized.mlir").write_text(source, encoding="utf-8")
-    llvm_mlir = _command([tools["mlir-opt"], _pipeline(lowering.LLVM_PASSES), "legalized.mlir"])
+    llvm_mlir = _command([*opt, _pipeline(lowering.LLVM_PASSES), "legalized.mlir"])
     Path("llvm.mlir").write_text(llvm_mlir, encoding="utf-8")
     llvm = _command([tools["mlir-translate"], "--mlir-to-llvmir", "llvm.mlir"])
     _verify_llvm_signature(llvm, signature)

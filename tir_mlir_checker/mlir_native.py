@@ -180,7 +180,7 @@ def _execute_stage(work, request, timeout):
 
 
 def execute_mlir(trace_dir, case, out_dir, *, stages=MLIR_STAGES, seed=0, timeout=120,
-                 mlir_opt=None, mlir_translate=None, clang=None, llvm_root=None):
+                 mlir_opt=None, mlir_translate=None, clang=None, llvm_root=None, deterministic=False):
     """Run one or both MLIR checkpoints; never call tilelang.compile or a simulator."""
     if not stages or len(set(stages)) != len(stages) or any(s not in MLIR_STAGES for s in stages):
         raise InputError("真机阶段必须是非空、不重复的 03_mlir_linalg / 04_mlir_final")
@@ -233,6 +233,7 @@ def execute_mlir(trace_dir, case, out_dir, *, stages=MLIR_STAGES, seed=0, timeou
         result = _execute_stage(work, {
             "stage": stage, **sources[stage], "peer": peer,
             "tools": tools, "bundle": str(packet), "seed": seed, "cases_fingerprint": fingerprint,
+            "deterministic": deterministic,
             "library": str(work / f"stage{stage[:2]}_native.so"),
             "outputs": str(work / "outputs.npz"), "tir_contract": binding,
         }, timeout)

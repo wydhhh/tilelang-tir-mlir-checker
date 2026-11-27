@@ -52,3 +52,6 @@ tir-mlir-check check --trace /path/to/where-trace --case /path/to/where-frozen/a
 格式 v1 由 `cases.json`、`cases.npz` 和适配器组成。JSON 记录来源、种子、策略、参数、输出槽和比较规则；加载先核对 NPZ 的 SHA-256，禁用 pickle。BF16 以 `uint16` 保存原始位型。每包最多 32 条、合计 64 MiB、单数组最多 100 万元素；非 C 连续输入直接拒绝。
 
 生成器只变异只读入槽，每条用例独立重算 NumPy 参考。为限定有限值域，`near_overflow` 探针取正幅度并对 Matmul、Sum 分别缩放 (2^{-5})、(2^{-6})；消去探针另外保留符号，并使用 1/32 网格限制归约顺序的舍入影响。比较仍沿用对应参考用例的规则，两阶段各自与参考比对。
+
+真机检出数值差异后，运行 `tir-mlir-check diagnose --trace TRACE --case CASE.py --out NEW_DIR`。退出码沿用 `check`：0 无差异、1 检出差异（含无法定位 Pass）、2 输入错误、3 工具故障、4 不支持。
+`diagnosis.json` / `diagnosis.md` 记录首个反例、阶段和静态切片；只有 03 通过且 04 失败才尝试 Pass 前缀复跑（可用 `--passes` 指定），并在证据一致时导出前后 IR 与 diff。Pass 结论只覆盖该反例和指定序列。
