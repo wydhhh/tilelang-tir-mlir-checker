@@ -62,7 +62,7 @@ class OfficialInputTests(unittest.TestCase):
 
     def test_node_location_is_not_presented_as_a_trace_line(self):
         from tir_mlir_checker.diagnostics import finding,agent_diagnostics,diagnostic_text
-        item = finding('NUM-OUTPUT-DIFFERENCE','mismatch','bounded_execution','different',stage=STAGES[0],
+        item = finding('NUM-OUTPUT-DIFFERENCE','mismatch','official_verifier','different',stage=STAGES[0],
             details={'tvm_location':{'node_path':'body.block.body','original_span':
                 {'source':'operator.py','line':99,'column':4}}})
         diagnostics=agent_diagnostics({'findings':[item]})
@@ -98,24 +98,15 @@ class OfficialExecutionTests(unittest.TestCase):
         for run in result['tir_verification']['runs']:
             self.assertEqual([c['status'] for c in run['checks']],['passed','passed'])
 
-    def test_real_where_all_five_stages(self):
-        result = check(FIXTURES/'where',tir_backend='tvm',dynamic=True,case=FIXTURES/'where_case.py',timeout=regression_timeout(120))
-        self.assert_official(result)
-        self.assertEqual(result['tool_status'],'ok',result['dynamic'])
-        self.assertEqual(len(result['dynamic']['tests']),15)
-        self.assertTrue(all(t['status']=='match' for t in result['dynamic']['tests']))
-        nodes = [t for t in result['dynamic']['tests'] if t['stage'] in STAGES[:3]]
-        self.assertTrue(all(t['backend']=='tvm_tir_nodes' for t in nodes))
-
-    def test_real_sum_all_five_stages(self):
-        result = check(FIXTURES/'sum',tir_backend='tvm',dynamic=True,case=FIXTURES/'sum_case.py',timeout=regression_timeout(120))
-        self.assert_official(result)
-        self.assertEqual(result['tool_status'],'ok',result['dynamic'])
-        self.assertEqual(len(result['dynamic']['tests']),15)
-        self.assertTrue(all(t['status']=='match' for t in result['dynamic']['tests']))
+    def test_real_where_and_sum(self):
+        for name in ('where', 'sum'):
+            with self.subTest(name=name):
+                result = check(FIXTURES/name, tir_backend='tvm', timeout=regression_timeout(120))
+                self.assert_official(result)
+                self.assertEqual(result['tool_status'], 'ok', result)
 
     def write_group(self,source,*,objects=True,name='trace'):
-        from test_execution import write_group
+        from tests.support.trace import write_group
         # Keep the unused MLIR side independent of the tested TIR programs.
         mlir = (FIXTURES/'where'/('03_mlir_linalg.mlir')).read_text()
         from tvm.script import ir as I, tir as T
@@ -134,11 +125,6 @@ class OfficialExecutionTests(unittest.TestCase):
             (trace/'manifest.json').write_text(json.dumps(manifest))
         return trace
 
-    def run_tir(self,trace,case):
-        result = check(trace,tir_backend='tvm',dynamic=True,case=case,stages=STAGES[:3],timeout=regression_timeout(120))
-        self.assert_official(result)
-        return result
-
     def test_minimal_add_copy_and_text_parser(self):
         source = '''from tvm.script import ir as I, tir as T
 @I.ir_module
@@ -151,13 +137,6 @@ class Module:
         for i in T.parallel(4):
             y[i] = scratch[i]
 '''
-        case = self.root/'case.py'
-        case.write_text('''import numpy as np
-from tir_mlir_checker.cases import TestCase
-def make_cases(seed):
-    x=np.array([-3,0,2,99],dtype="float32")
-    yield TestCase("distinct",(x,np.empty_like(x)),(1,),(x+np.float32(1),))
-''')
         for objects in (True,False):
             trace = self.write_group(source,objects=objects,name='object' if objects else 'text')
             if not objects:
@@ -168,51 +147,11 @@ def make_cases(seed):
                     file.write_bytes(raw)
                     record.update(sha256=hashlib.sha256(raw).hexdigest(),bytes=len(raw),lines=len(raw.splitlines()))
                 (trace/'manifest.json').write_text(json.dumps(manifest))
-            result = self.run_tir(trace,case)
-            self.assertEqual(result['tool_status'],'ok',result['dynamic'])
-            self.assertEqual(len(result['dynamic']['tests']),3)
+            result = check(trace, tir_backend='tvm', timeout=regression_timeout(120))
+            self.assert_official(result)
+            self.assertEqual(result['tool_status'], 'ok', result)
 
-    def test_four_semantic_mutations_with_independent_reference(self):
-        source = '''from tvm.script import ir as I, tir as T
-@I.ir_module
-class Module:
-    @T.prim_func
-    def main(x: T.Buffer((4,4), "float32"), y: T.Buffer((4,), "float32")):
-        acc = T.alloc_buffer((4,), "float32")
-        for i in T.serial(4):
-            acc[i] = T.float32(0)
-            for j in T.serial(4):
-                acc[i] = acc[i] + x[i,j]
-            y[i] = acc[i]
-'''
-        case = self.root/'case.py'
-        case.write_text('''import numpy as np
-from tir_mlir_checker.cases import TestCase,Comparison
-def make_cases(seed):
-    x=np.arange(16,dtype="float32").reshape(4,4)+np.float32(.12345)
-    expected=np.zeros(4,dtype="float32")
-    for j in range(4): expected=np.add(expected,x[:,j],dtype=np.float32)
-    yield TestCase("distinct",(x,np.empty(4,dtype="float32")),(1,),(expected,),comparison=Comparison("bitwise"))
-''')
-        self.assertEqual(self.run_tir(self.write_group(source,name='valid'),case)['tool_status'],'ok')
-        changes = {
-            'wrong_index':source.replace('x[i,j]','x[i,0]'),
-            'missing_write':source.replace('y[i] = acc[i]','T.evaluate(0)'),
-            'wrong_init':source.replace('T.float32(0)','T.float32(1)'),
-            'early_precision':source.replace('acc[i] + x[i,j]','T.Cast("float32", T.Cast("bfloat16", acc[i] + x[i,j]))'),
-            'missing_init':source.replace('acc[i] = T.float32(0)','T.evaluate(0)'),
-        }
-        for name,mutated in changes.items():
-            with self.subTest(name=name):
-                result = self.run_tir(self.write_group(mutated,name=name),case)
-                self.assertEqual(result['tool_status'],'mismatch',result['dynamic'])
-                self.assertEqual(result['semantic_conclusion'],'bounded_counterexample')
-                self.assertTrue(any(f['rule_id'] in {'NUM-OUTPUT-DIFFERENCE','MEM-OUTPUT-UNWRITTEN','MEM-UNINITIALIZED'} for f in result['findings']))
-                for f in result['findings']:
-                    if f['method'] in {'bounded_execution','bounded_symbolic'}:
-                        self.assertTrue(all(not loc.get('line') for loc in f['locations']))
-
-    def test_version_mismatch_and_unknown_call_are_explicit(self):
+    def test_version_mismatch_is_explicit(self):
         trace = self.root/'version';shutil.copytree(FIXTURES/'where',trace)
         manifest = json.loads((trace/'manifest.json').read_text())
         manifest['tir_objects'][STAGES[1]]['tvm']['git_commit'] = 'incompatible'
@@ -222,24 +161,6 @@ def make_cases(seed):
         runs = result['tir_verification']['runs']
         self.assertEqual([r['status'] for r in runs],['passed','unsupported','passed'])
         self.assertEqual(runs[1]['failure_kind'],'version_incompatible')
-        source = '''from tvm.script import ir as I, tir as T
-@I.ir_module
-class Module:
-    @T.prim_func
-    def main(x: T.Buffer((4,), "float32"), y: T.Buffer((4,), "float32")):
-        for i in T.serial(4):
-            y[i] = T.call_extern("float32", "unimplemented", x[i])
-'''
-        case = self.root/'unknown_case.py'
-        case.write_text('''import numpy as np
-from tir_mlir_checker.cases import TestCase
-def make_cases(seed):
-    yield TestCase("unknown",(np.ones(4,dtype="float32"),np.empty(4,dtype="float32")),(1,),(np.ones(4,dtype="float32"),))
-''')
-        result = self.run_tir(self.write_group(source,name='unknown'),case)
-        self.assertEqual(result['tool_status'],'unsupported')
-        records = result['dynamic']['tests'] + list(result['dynamic']['stage_support'].values())
-        self.assertTrue(any('tir.call_extern' in t.get('reason','') for t in records))
 
     def test_official_ssa_rejection_is_not_a_semantic_counterexample(self):
         tvm = self.tvm
@@ -249,7 +170,7 @@ def make_cases(seed):
             tvm.tir.LetStmt(var,tvm.tir.IntImm('int32',2),tvm.tir.Evaluate(var))])
         obj = tvm.IRModule({'main':tvm.tir.PrimFunc([],body)})
         self.assertFalse(tvm.tir.analysis.verify_ssa(obj['main']))
-        from test_execution import write_group
+        from tests.support.trace import write_group
         mlir = (FIXTURES/'where'/'03_mlir_linalg.mlir').read_text()
         text = obj.script();trace = write_group(self.root/'invalid',[text]*3+[mlir]*2)
         manifest = json.loads((trace/'manifest.json').read_text())

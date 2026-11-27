@@ -58,13 +58,12 @@ class DeliveryTests(unittest.TestCase):
             captured={'exit_code':0,'tool_status':'ok','ir':[]}
             with patch('tir_mlir_checker.capture.export_trace',return_value=captured) as export, \
                  patch('tir_mlir_checker.cli.check',return_value={'exit_code':0}) as check, \
-                 patch('tir_mlir_checker.cli._response',return_value={'tool_status':'ok'}), \
+                 patch('tir_mlir_checker.cli._response',return_value={'tool_status':'ok','exit_code':0}), \
                  contextlib.redirect_stdout(io.StringIO()) as stdout:
                 code=main(['run','--adapter','operator.py','--out',str(out),'--static-only'])
             self.assertEqual(code,0)
             export.assert_called_once_with('operator.py',out/'trace',timeout=600)
             self.assertEqual(check.call_args.args,(out/'trace',))
             self.assertEqual(check.call_args.kwargs['out_dir'],out)
-            self.assertFalse(check.call_args.kwargs['dynamic'])
-            self.assertIsNone(check.call_args.kwargs['case'])
+            self.assertNotIn('case', check.call_args.kwargs)
             self.assertEqual(json.loads(stdout.getvalue())['capture'],captured)

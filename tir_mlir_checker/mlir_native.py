@@ -18,7 +18,6 @@ from .trace_io import InputError, STAGES, load_trace
 
 
 MLIR_STAGES = STAGES[3:]
-EXECUTION_MODES = ("ir", "native", "hybrid")
 STAGE_LABELS = dict(zip(MLIR_STAGES, ("03_native", "04_native")))
 
 
@@ -256,80 +255,38 @@ def execute_mlir(trace_dir, case, out_dir, *, stages=MLIR_STAGES, seed=0, timeou
     return result
 
 
-def _replay_case(native):
-    """Pick the first counterexample at the earliest failing native stage."""
-    for label in (*STAGE_LABELS.values(), "final_native"):
-        stage = native["stages"].get(label, {})
-        if stage.get("exit_code") == 1:
-            for test in stage.get("tests", ()):
-                if not test["match"]:
-                    return test["case"]
-    return None
+def _finish_request(native, checked, out):
+    from .report import write_report
 
-
-def _finish_request(native, trace, out, *, mode, timeout, options):
-    from . import check
-    from .cli import _response
-
-    response = {**native, "execution_mode": mode, "native_execution": native,
-                "ir_check": None, "official_verification": {}}
-    if "stages" not in native:
-        return response
-    wants_replay = mode == "hybrid" and native["exit_code"] == 1
-    replay_name = _replay_case(native) if wants_replay else None
-    expected = native.get("case_preparation", {}).get("case_fingerprints", {}).get(replay_name)
-    bundle = native.get("case_bundle")
-    replay = None
-    if bundle and expected:
-        replay = Path(bundle).parent / "replay.py"
-        replay.write_text("from tir_mlir_checker.mlir_native_worker import read_cases\n"
-                          "def make_cases(seed):\n"
-                          f"    cases = read_cases({bundle!r}, {native['cases_fingerprint']!r})\n"
-                          f"    return [case for case in cases if case.name == {replay_name!r}]\n",
-                          encoding="utf-8")
-    verification_started = time.perf_counter()
-    checked = check(trace, out_dir=out / "ir-check", dynamic=bool(replay),
-                    case=str(replay) if replay else None, timeout=timeout, **options)
-    ir = _response(checked)
-    ir["wall_seconds"] = round(time.perf_counter() - verification_started, 6)
+    code = next(c for c in (2, 3, 1, 4, 0) if c in (native["exit_code"], checked["exit_code"]))
     official = {k: checked[k] for k in ("tir_verification", "mlir_python_verification", "mlir_verification")
                 if k in checked}
-    ir.update(official)
-    response.update(ir_check=ir, official_verification=official,
-                    artifacts={**native["artifacts"], **ir["artifacts"]})
-    if replay:
-        case_binding = checked["dynamic"].get("cases_fingerprint")
-        observed = {s["id"]: s["sha256"] for s in ir["ir"]}
-        trace_bound = all(observed.get(s["stage"]) == s["source_sha256"]
-                          for k, s in native["stages"].items() if k in STAGE_LABELS.values())
-        response["artifacts"]["replay_adapter"] = str(replay)
-        ir["native_replay_cases"] = [replay_name]
-        ir["native_replay_binding"] = "matched" if case_binding == expected and trace_bound else "not_confirmed"
-        if ir["native_replay_binding"] != "matched":
-            response["diagnostics"] = [*native["diagnostics"], "IR 回放未确认与真机输入/快照绑定，不能据此定位。"]
-        # Replay is a diagnostic aid. Its budget or support cannot erase a
-        # counterexample already observed on native hardware.
-        return response
-    if wants_replay:
-        ir["native_replay_binding"] = "not_confirmed"
-        response["diagnostics"] = [*native["diagnostics"], "缺少可核验的失败用例，未启动 IR 回放。"]
-        return response
-    code = next(c for c in (2, 3, 1, 4, 0) if c in (native["exit_code"], ir["exit_code"]))
-    response.update(exit_code=code, tool_status=native_status(code)["tool_status"],
-                    diagnostics=native["diagnostics"] + ir["diagnostics"])
-    return response
+    checked.update(exit_code=code, tool_status=native_status(code)["tool_status"],
+                   semantic_conclusion=native["semantic_conclusion"], native_execution=native,
+                   official_verification=official, static_summary=checked["summary"],
+                   summary=native.get("summary"),
+                   diagnostics=[*native["diagnostics"], *checked["diagnostics"]],
+                   artifacts=dict(native["artifacts"]))
+    if out is not None:
+        write_report(checked, out, native_run=True)
+    return checked
 
 
-def check_native_trace(trace, out, *, case, mode, timeout, native_tools=None, **options):
-    out = Path(out).expanduser().resolve()
-    if out.exists() or out.is_relative_to(Path(trace).expanduser().resolve()):
-        raise InputError("真机输出必须是 Trace 之外的新目录")
+def check_native_trace(trace, out, *, case, timeout, native_tools=None, **options):
+    from . import _inspect
+    from .report import validate_report_dir
+
+    out = validate_report_dir(out, trace)
+    checked = _inspect(trace, timeout=timeout, **{k: v for k, v in options.items() if k != "seed"})
+    if checked["exit_code"] == 2:
+        return checked
     native = execute_mlir(trace, case, out / "mlir-native", seed=options.get("seed", 0),
                           timeout=timeout, mlir_opt=options.get("mlir_opt"), **(native_tools or {}))
-    return _finish_request(native, trace, out, mode=mode, timeout=timeout, options=options)
+    return _finish_request(native, checked, out)
 
 
-def run_native_pipeline(adapter, out, *, mode, timeout, native_tools=None, **options):
+def run_native_pipeline(adapter, out, *, timeout, native_tools=None, **options):
+    from . import _inspect
     from .capture import export_trace
 
     out = Path(out).expanduser().resolve()
@@ -343,10 +300,10 @@ def run_native_pipeline(adapter, out, *, mode, timeout, native_tools=None, **opt
     # final artifact, so missing tools have the same result as check.
     _, reason = _environment(mlir_opt=options.get("mlir_opt"), **(native_tools or {}))
     if reason:
-        return _finish_request(native_status(4, reason), trace, out, mode=mode, timeout=timeout, options=options)
+        return native_status(4, reason)
     capture = export_trace(adapter, trace, timeout=timeout, native_seed=options.get("seed", 0))
     if capture["exit_code"] != 0:
-        return {**capture, "execution_mode": mode}
+        return capture
     capture = dict(capture)
     final = capture.pop("native_execution")
     mlir_result = execute_mlir(trace, adapter, out / "mlir-native", timeout=timeout,
@@ -358,5 +315,6 @@ def run_native_pipeline(adapter, out, *, mode, timeout, native_tools=None, **opt
     combined = {**mlir_result, **_aggregate({**stages, "final_native": final}),
                 "artifacts": {**capture["artifacts"], **mlir_result["artifacts"],
                               "final_native_report": final["artifacts"].get("native_report")}}
-    return {**_finish_request(combined, trace, out, mode=mode, timeout=timeout, options=options),
-            "capture": capture}
+    checked = _inspect(trace, timeout=timeout, **{k: v for k, v in options.items() if k != "seed"})
+    checked["capture"] = capture
+    return _finish_request(combined, checked, out)

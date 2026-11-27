@@ -35,7 +35,7 @@ def _rv64_elf(image):
 
 def load_cases(make_cases, seed, *, native_scalars=False):
     from .cases import argument_array, validate_case
-    from .execution import Unsupported
+    from .dtypes import Unsupported
     from .trace_io import InputError
     if not callable(make_cases):
         raise InputError("真机模式要求适配文件定义 make_cases(seed)")
@@ -62,7 +62,7 @@ def load_cases(make_cases, seed, *, native_scalars=False):
 
 
 def _compare_cases(host, make_cases, seed, output):
-    from .execution import Unsupported
+    from .dtypes import Unsupported
 
     params = host.signature.params
     dense = r"memref<(?:(?:[1-9][0-9]*)x)*(?:i(?:1|8|16|32|64)|ui(?:8|16|32|64)|f16|bf16|f32|f64)>"
@@ -137,7 +137,7 @@ def compare_cases(host, cases, seed, output):
 
 def run_compiled(compiled, make_cases, seed, out, run_id, *, compile_seconds=None):
     """Use this process's already loaded library; never rebuild or use QEMU."""
-    from .execution import Unsupported
+    from .dtypes import Unsupported
     from .trace_io import InputError
 
     binary = {}
@@ -171,25 +171,16 @@ def run_compiled(compiled, make_cases, seed, out, run_id, *, compile_seconds=Non
 
 
 def run_native_operator(adapter, out, *, timeout, **options):
-    from . import check
+    """Capture and check only the final binary for direct Python callers."""
+    from . import _inspect
     from .capture import export_trace
-    from .cli import _response
+    from .mlir_native import _finish_request
 
     trace = out / "trace"
     capture = export_trace(adapter, trace, timeout=timeout, native_seed=options.get("seed", 0))
     if capture["exit_code"] != 0:
         return capture
-    native = capture.pop("native_execution")
-    # Honor explicit official frontends without asking either interpreter to
-    # execute the operator. Keep its structure evidence separate from native.
-    checked = check(trace, out_dir=out / "ir-check", dynamic=False, timeout=timeout, **options)
-    ir = _response(checked)
-    if "mlir_verification" in checked:
-        ir["mlir_verification"] = checked["mlir_verification"]
-    code = next(c for c in (2, 3, 1, 4, 0) if c in (native["exit_code"], ir["exit_code"]))
-    return {**native_status(code), "execution_mode": "native",
-            "executed": native["executed"],
-            "semantic_conclusion": native["semantic_conclusion"],
-            "summary": native["summary"], "diagnostics": native["diagnostics"] + ir["diagnostics"],
-            "artifacts": {**capture["artifacts"], **ir["artifacts"], **native["artifacts"]},
-            "ir_check": ir, "capture": capture, "native_execution": native}
+    native = capture["native_execution"]
+    checked = _inspect(trace, timeout=timeout, **{key: value for key, value in options.items() if key != "seed"})
+    checked["capture"] = {key: value for key, value in capture.items() if key != "native_execution"}
+    return _finish_request(native, checked, out)

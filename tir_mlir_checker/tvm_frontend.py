@@ -18,11 +18,10 @@ def identity(tvm):
             "python_module": str(Path(tvm.__file__).resolve())}
 
 
-def load_stages(group):
-    """Return actual PrimFuncs and per-stage diagnostics, never AST fallbacks."""
+def verify_stages(group):
+    """Return per-stage diagnostics from TVM, without falling back to AST."""
     result = {"status": "passed", "runs": [], "scope":
               "官方 SSA/结构检查；不证明边界安全、数值等价或真机正确。"}
-    functions = {}
     try:
         from tilelang import tvm
         result["environment"] = identity(tvm)
@@ -30,7 +29,7 @@ def load_stages(group):
         result.update(status="unsupported", reason=f"匹配的 TileLang/TVM 不可用：{exc}")
         result["runs"] = [{"stage": s, "status": "unsupported", "failure_kind": "dependency_unavailable",
                            "diagnostic": str(exc)} for s in STAGES[:3]]
-        return functions, result
+        return result
     for stage in STAGES[:3]:
         run = {"stage": stage, "status": "unsupported", "checks": [], "text_line_mapping": "unavailable"}
         result["runs"].append(run)
@@ -49,7 +48,7 @@ def load_stages(group):
                     # The object and text must describe the same actual capture.
                     canonical = obj.script()
                     if hashlib.sha256(canonical.encode()).hexdigest() != entry["text_sha256"]:
-                        run.update(failure_kind="object_text_incompatible", diagnostic="对象打印与绑定阶段不一致；未静默改用文本解释。")
+                        run.update(failure_kind="object_text_incompatible", diagnostic="对象打印与绑定阶段不一致；未改用文本解析。")
                     else:
                         run["binding"] = "object_canonical_text_sha256"
                         run["status"] = "loaded"
@@ -84,17 +83,9 @@ def load_stages(group):
                                           "diagnostic": f"{type(exc).__name__}: {exc}"})
             states = {c["status"] for c in run["checks"]}
             run["status"] = "invalid_ir" if "invalid_ir" in states else ("unsupported" if "unsupported" in states else "passed")
-            if run["status"] == "passed":
-                functions[stage] = fun
         except Exception as exc:
             run.update(status="unsupported", failure_kind="object_or_parser_incompatible",
                        diagnostic=f"{type(exc).__name__}: {exc}")
     states = {r["status"] for r in result["runs"]}
     result["status"] = "error" if "invalid_ir" in states else ("unsupported" if states != {"passed"} else "passed")
-    return functions, result
-
-
-def verify_only(request):
-    from .trace_io import load_trace
-    _, verification = load_stages(load_trace(request["trace"]))
-    return {"status": verification["status"], "executed": False, "tir_verification": verification}
+    return result

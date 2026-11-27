@@ -2,7 +2,6 @@ from hashlib import sha256
 import json
 import platform
 from pathlib import Path
-import runpy
 import shutil
 import signal
 import sys
@@ -10,7 +9,7 @@ import sys
 import numpy as np
 import pytest
 
-from tir_mlir_checker import mlir_native as native, mcp_server
+from tir_mlir_checker import mlir_native as native
 from tir_mlir_checker.mlir_native_worker import read_cases, write_cases
 from tir_mlir_checker.trace_io import InputError
 from tir_mlir_checker.cases import TestCase as OperatorCase, cases_fingerprint
@@ -24,18 +23,19 @@ ADAPTER = WHERE.with_name("where_case.py")
 def test_non_riscv_and_missing_tool_do_not_fall_back(monkeypatch, tmp_path):
     monkeypatch.setattr(platform, "machine", lambda: "x86_64")
     out = tmp_path / "result"
-    for mode in ("native", "hybrid"):
-        result = native.check_native_trace(WHERE, out, mode=mode, case=ADAPTER, timeout=1)
-        assert result["exit_code"] == 4 and result["ir_check"] is None and not out.exists()
-        result = native.run_native_pipeline(ADAPTER, out, mode=mode, timeout=1)
-        assert result["exit_code"] == 4 and result["ir_check"] is None and not out.exists()
+    from tir_mlir_checker import check
+
+    result = check(WHERE, out_dir=out, case=ADAPTER, timeout=1)
+    assert result["exit_code"] == result["native_execution"]["exit_code"] == 4
+    assert "ir_check" not in result and Path(result["artifacts"]["evidence"]).is_file()
+    assert native.run_native_pipeline(ADAPTER, out.with_name("run"), timeout=1)["exit_code"] == 4
     monkeypatch.setattr(platform, "machine", lambda: "riscv64")
     monkeypatch.setattr(platform, "system", lambda: "Linux")
     monkeypatch.delenv("LD_PRELOAD", raising=False)
-    result = native.check_native_trace(WHERE, out, mode="native", case=ADAPTER, timeout=1,
+    result = native.check_native_trace(WHERE, out.with_name("missing-tool"), case=ADAPTER, timeout=1,
                                        mlir_opt=str(tmp_path / "missing"))
     assert result["exit_code"] == 4 and "找不到 mlir-opt" in result["diagnostics"][0]
-    result = native.run_native_pipeline(ADAPTER, out, mode="native", timeout=1,
+    result = native.run_native_pipeline(ADAPTER, out.with_name("missing-tool-run"), timeout=1,
                                         mlir_opt=str(tmp_path / "missing"))
     assert result["exit_code"] == 4 and "找不到 mlir-opt" in result["diagnostics"][0]
 
@@ -92,61 +92,6 @@ def test_attribution_tracks_boundary_and_binding():
     a = dict(passed, cases_fingerprint="A")
     b = dict(mismatch, cases_fingerprint="B")
     assert native._aggregate({"03_native": a, "04_native": b})["failure_kind"] == "case_binding"
-
-
-@pytest.mark.parametrize(("mode", "code", "replay"), [("native", 1, False), ("hybrid", 0, False),
-                                                       ("hybrid", 1, True)])
-def test_hybrid_dispatches_replay_only_for_numeric_mismatch(monkeypatch, tmp_path, mode, code, replay):
-    import tir_mlir_checker
-    from tir_mlir_checker import cli
-
-    expected = native.MLIR_STAGES[0]
-    bundle = tmp_path / "inputs"
-    value = np.array([1], dtype=np.float32)
-    cases = [OperatorCase(name, (value, value.copy()), (1,), (value.copy(),)) for name in ("ok", "bad")]
-    selected = cases_fingerprint([cases[1]])
-    data = {**native.native_status(code), "case_bundle": str(bundle), "cases_fingerprint": write_cases(bundle, cases),
-            "case_preparation": {"case_fingerprints": {c.name: cases_fingerprint([c]) for c in cases}},
-            "stages": {"03_native": {**native.native_status(code), "stage": expected, "source_sha256": "s1",
-                                     "tests": [{"case": "ok", "match": True}, {"case": "bad", "match": False}]}}}
-    checked = {**native.native_status(4 if replay else 0), "ir": [{"id": expected, "sha256": "s1"}],
-               "dynamic": {"cases_fingerprint": selected if replay else None},
-               "tir_verification": {"status": "passed"}}
-
-    def check(trace, *, dynamic, case, **kwargs):
-        assert trace == WHERE and dynamic is replay
-        if replay:
-            used = runpy.run_path(case)["make_cases"](0)
-            assert [item.name for item in used] == ["bad"]
-            assert cases_fingerprint(used) == selected
-        else:
-            assert case is None
-        return checked
-
-    monkeypatch.setattr(tir_mlir_checker, "check", check)
-    monkeypatch.setattr(cli, "_response", lambda result: result.copy())
-    result = native._finish_request(data, WHERE, tmp_path, mode=mode, timeout=120, options={})
-    assert result["exit_code"] == code  # Diagnostic replay cannot erase a native counterexample.
-    assert result["native_execution"]["exit_code"] == code
-    assert result["official_verification"]["tir_verification"]["status"] == "passed"
-    assert result["ir_check"].get("native_replay_binding") == ("matched" if replay else None)
-    assert result["ir_check"].get("native_replay_cases") == (["bad"] if replay else None)
-
-
-def test_mcp_native_and_hybrid_parameter_contract(monkeypatch, tmp_path):
-    monkeypatch.setattr(platform, "machine", lambda: "x86_64")
-    monkeypatch.setenv("TIR_MLIR_DEFAULT_OUT_ROOT", str(tmp_path))
-    args = {"trace_dir": str(WHERE), "execution_mode": "native"}
-    for variant, code in ((args, 2), ({**args, "case": str(ADAPTER)}, 4),
-                          ({**args, "case": str(ADAPTER), "execution_mode": "hybrid"}, 4),
-                          ({**args, "dynamic": True}, 2)):
-        result = mcp_server._call({"name": "check_trace", "arguments": variant})
-        assert result["isError"] is (code in (2, 3))
-        assert result["structuredContent"]["exit_code"] == code
-    for mode in ("native", "hybrid"):
-        result = mcp_server._call({"name": "run_operator", "arguments": {
-            "adapter": str(ADAPTER), "execution_mode": mode, "static_only": True}})
-        assert result["isError"] and result["structuredContent"]["exit_code"] == 2
 
 
 def test_real_stage_elf_and_scalar_storage_abi(tmp_path):
@@ -337,7 +282,7 @@ def make_cases(seed):
 
 def test_paired_dynamic_signature_rejects_conflicting_contracts():
     from collections import namedtuple
-    from tir_mlir_checker.execution import Unsupported
+    from tir_mlir_checker.dtypes import Unsupported
     from tir_mlir_checker.mlir_native_worker import _same_signature
 
     param = namedtuple("MemRef", "shape dtype mlir_type")

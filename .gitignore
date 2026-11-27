@@ -8,9 +8,6 @@
 !/README.md
 !/tir_mlir_checker/
 !/tests/
-!/scripts/
-/scripts/*
-!/scripts/run-tir-mlir-mcp.sh
 !/skills/
 /skills/*
 !/skills/tir-mlir-check/

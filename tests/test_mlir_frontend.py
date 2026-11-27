@@ -90,82 +90,22 @@ class OfficialMLIRTests(unittest.TestCase):
         (trace/'manifest.json').write_text(json.dumps(manifest))
         return trace
 
-    def case(self,name,shape=(4,),reference='x+np.float32(1)'):
-        file=self.root/(name+'.py')
-        file.write_text('''import numpy as np
-from tir_mlir_checker.cases import TestCase,Comparison
-def make_cases(seed):
-    x=np.arange('''+str(__import__('math').prod(shape))+''',dtype="float32").reshape('''+repr(shape)+''')+np.float32(.12345)
-    expected='''+reference+'''
-    yield TestCase("distinct",(x,np.empty_like(expected)),(1,),(expected,),comparison=Comparison("bitwise"))
-''')
-        return file
-
-    def execute(self,trace,case,**kwargs):
-        return check(trace,mlir_backend='official',dynamic=True,case=case,stages=STAGES[3:],timeout=regression_timeout(120),**kwargs)
-
     def test_official_static_check_is_separate_from_execution(self):
         result=check(FIXTURES/'where',mlir_backend='official',out_dir=self.root/'report')
         self.assertEqual(result['tool_status'],'ok',result)
         self.assertEqual(result['mlir_python_verification']['status'],'passed')
-        self.assertEqual(result['dynamic']['status'],'not_requested')
         self.assertEqual(result['semantic_conclusion'],'not_established')
         self.assertTrue(all(result['facts'][s]['official_object_verified'] for s in STAGES[3:]))
 
-    def test_copy_fill_parallel_and_generic_assembly(self):
-        case=self.case('copy')
-        result=self.execute(self.group('normal',COPY),case)
-        self.assertEqual(result['tool_status'],'ok',result['dynamic'])
-        self.assertEqual(len(result['dynamic']['tests']),2)
+    def test_structured_loops_and_generic_assembly(self):
         import mlir.ir as ir
+
         with ir.Context() as ctx:
             ctx.load_all_available_dialects()
-            generic=ir.Module.parse(COPY).operation.get_asm(print_generic_op_form=True)
-        result=self.execute(self.group('generic','# comment\n'.replace('#','//')+generic),case)
-        self.assertEqual(result['tool_status'],'ok',result['dynamic'])
-        self.assertTrue(all(t['backend']=='mlir_operation_objects' for t in result['dynamic']['tests']))
-
-    def test_five_deliberate_errors_produce_counterexamples(self):
-        reference='np.add.reduce(x,axis=1,dtype=np.float32)'
-        # Independent sequential reference, preserving the intended f32 order.
-        case=self.case('sum',(4,4),reference)
-        text=case.read_text().replace('expected='+reference,
-            'expected=np.zeros(4,dtype="float32")\n    for j in range(4): expected=np.add(expected,x[:,j],dtype=np.float32)')
-        case.write_text(text)
-        valid=self.execute(self.group('valid',SUM),case)
-        self.assertEqual(valid['tool_status'],'ok',valid['dynamic'])
-        changes={
-            'index':SUM.replace('%x[%i, %j]','%x[%i, %c0]'),
-            'missing_write':SUM.replace('memref.store %sum, %y[%i] : memref<4xf32>',''),
-            'initial_value':SUM.replace('arith.constant 0.0 : f32','arith.constant 1.0 : f32'),
-            'early_precision':SUM.replace('scf.yield %next : f32',
-                '%rough = arith.truncf %next : f32 to bf16\n        %up = arith.extf %rough : bf16 to f32\n        scf.yield %up : f32'),
-            'uninitialized':SUM.replace('linalg.fill ins(%zero : f32) outs(%acc : memref<4xf32>)',''),
-        }
-        for name,source in changes.items():
-            with self.subTest(name=name):
-                result=self.execute(self.group(name,source),case)
-                self.assertEqual(result['mlir_python_verification']['status'],'passed',result)
-                self.assertEqual(result['tool_status'],'mismatch',result['dynamic'])
-                self.assertEqual(result['semantic_conclusion'],'bounded_counterexample')
-                self.assertTrue(any(f['rule_id'] in {'NUM-OUTPUT-DIFFERENCE','MEM-OUTPUT-UNWRITTEN','MEM-UNINITIALIZED'} for f in result['findings']))
-
-    def test_out_of_bounds_and_explicit_locations(self):
-        case=self.case('copy')
-        bad=COPY.replace('%x[%i]','%x[%four]')
-        result=self.execute(self.group('bounds',bad),case)
-        self.assertEqual(result['tool_status'],'mismatch')
-        fault=next(f for f in result['findings'] if f['rule_id']=='MEM-OUT-OF-BOUNDS' and f['method']=='bounded_execution')
-        expected=next(i for i,line in enumerate(bad.splitlines(),1) if 'memref.load %x' in line)
-        self.assertEqual(fault['locations'][0]['line'],expected)
-        explicit=bad.replace('memref.load %x[%four] : memref<4xf32>',
-            'memref.load %x[%four] : memref<4xf32> loc("original.py":999:2)')
-        result=self.execute(self.group('debug_location',explicit),case,out_dir=self.root/'report')
-        self.assertEqual(result['tool_status'],'mismatch')
-        fault=next(f for f in result['findings'] if f['rule_id']=='MEM-OUT-OF-BOUNDS' and f['method']=='bounded_execution')
-        self.assertIsNone(fault['locations'][0]['line'])
-        self.assertIn('original.py',fault['details']['mlir_location']['ir_location'])
-        self.assertIn('node_path',fault['details']['mlir_location'])
+            generic = ir.Module.parse(COPY).operation.get_asm(print_generic_op_form=True)
+        result = check(self.group('structured', '// comment\n'+generic, SUM),
+                       mlir_backend='official', timeout=regression_timeout(120))
+        self.assertEqual(result['mlir_python_verification']['status'], 'passed', result)
 
     def test_ssa_type_and_unknown_dialect_rejections(self):
         invalid=COPY.replace('arith.addf %a, %b','arith.addf %missing, %b')
@@ -181,31 +121,7 @@ def make_cases(seed):
         self.assertEqual(result['tool_status'],'unsupported',result)
         self.assertTrue(all(r['failure_kind']=='dialect_incompatible' for r in result['mlir_python_verification']['runs']))
 
-    def test_unknown_operation_and_fastmath_do_not_disappear(self):
-        unknown=COPY.replace('%c = arith.constant 1.0 : f32',
-            '%c = arith.constant 1.0 : f32\n    %false = arith.constant false\n    scf.if %false {\n      %atan = math.atan %c : f32\n    }')
-        case=self.case('unknown')
-        for name,text in (
-            ('unknown_op',unknown),
-            ('flags',COPY.replace('arith.addf %a, %b : f32','arith.addf %a, %b fastmath<reassoc> : f32')),
-            ('module_attributes',COPY.replace('module {','module attributes {checker.target = "unmodeled"} {',1)),
-        ):
-            result=self.execute(self.group(name,text),case)
-            self.assertEqual(result['mlir_python_verification']['status'],'passed',result)
-            self.assertEqual(result['tool_status'],'unsupported',result['dynamic'])
-            self.assertFalse(result['dynamic']['tests'])
-
-    def test_parallel_conflict_is_detected(self):
-        bad=COPY.replace('memref.store %v, %tmp[%i]','memref.store %v, %tmp[%zero]')
-        result=self.execute(self.group('conflict',bad),self.case('conflict'))
-        self.assertEqual(result['tool_status'],'mismatch')
-        self.assertTrue(any(f['rule_id']=='PARALLEL-CONFLICT' for f in result['findings']))
-
-    def test_layout_and_binding_fingerprint_are_enforced(self):
-        layout=COPY.replace('%x: memref<4xf32>','%x: memref<4xf32, strided<[2]>>').replace(
-            'memref.load %x[%i] : memref<4xf32>','memref.load %x[%i] : memref<4xf32, strided<[2]>>')
-        result=self.execute(self.group('layout',layout),self.case('layout'))
-        self.assertEqual(result['tool_status'],'unsupported',result)
+    def test_binding_fingerprint_is_enforced(self):
         trace=self.group('version',COPY)
         manifest=json.loads((trace/'manifest.json').read_text());manifest['mlir_environment']={'extension_sha256':'different'}
         (trace/'manifest.json').write_text(json.dumps(manifest))
@@ -217,14 +133,9 @@ def make_cases(seed):
     def test_real_where_and_sum_all_five_official_stages(self):
         for name in ('where','sum'):
             with self.subTest(name=name):
-                result=check(FIXTURES/name,tir_backend='tvm',mlir_backend='official',dynamic=True,
-                    case=FIXTURES/(name+'_case.py'),timeout=regression_timeout(180),out_dir=self.root/(name+'_report'))
-                self.assertEqual(result['tool_status'],'ok',result['dynamic'])
+                result=check(FIXTURES/name,tir_backend='tvm',mlir_backend='official',
+                    timeout=regression_timeout(180),out_dir=self.root/(name+'_report'))
+                self.assertEqual(result['tool_status'],'ok',result)
                 self.assertEqual(result['tir_verification']['status'],'passed')
                 self.assertEqual(result['mlir_python_verification']['status'],'passed')
-                self.assertEqual(len(result['dynamic']['tests']),15)
-                self.assertTrue(all(t['status']=='match' for t in result['dynamic']['tests']))
-                self.assertEqual({t['backend'] for t in result['dynamic']['tests']}, {'tvm_tir_nodes','mlir_operation_objects'})
-
-
 if __name__=='__main__': unittest.main()

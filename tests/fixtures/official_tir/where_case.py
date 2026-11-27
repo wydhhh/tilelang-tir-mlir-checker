@@ -1,6 +1,6 @@
 import numpy as np
 from tir_mlir_checker.cases import TestCase, Comparison
-from tir_mlir_checker.execution import dtype
+from tir_mlir_checker.dtypes import dtype
 compile_options = {"target":"riscv", "out_idx":[3]}
 POLICY=Comparison("tolerance",rtol=1e-4,atol=1e-5,signed_zero_equal=True)
 def tc(name,args,outputs,expected,policy=POLICY):

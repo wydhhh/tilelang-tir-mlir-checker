@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from .execution import Unsupported
+from .dtypes import Unsupported
 
 
 @dataclass(frozen=True)

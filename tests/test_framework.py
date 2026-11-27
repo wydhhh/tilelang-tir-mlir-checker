@@ -50,7 +50,6 @@ class FrameworkTests(unittest.TestCase):
                 self.assertTrue(all(set(s["verified_fields"]) == {"sha256", "bytes", "lines"}
                                     for s in result["input"]["stages"]))
                 self.assertEqual(set(result["facts"]), set(STAGES))
-                self.assertEqual(result["dynamic"]["status"], "not_requested")
                 self.assertFalse(result["historical_execution"]["executed_in_this_check"])
 
     def test_tamper_is_input_error_not_semantic_mismatch(self):
@@ -104,18 +103,6 @@ class FrameworkTests(unittest.TestCase):
         target = self.copy_group()
         self.change_manifest(target, lambda m: m.update(schema_version=2))
         self.assertEqual(check(target)["tool_status"], "input_error")
-
-    def test_dynamic_request_never_counts_history_as_execution(self):
-        case = self.temp / "case.py"
-        case.write_text("# No make_cases: not a valid execution adapter\n")
-        result = check(BATCH / "Where", dynamic=True, case=case)
-        self.assertEqual(result["exit_code"], 4)
-        self.assertEqual(result["dynamic"]["status"], "unsupported")
-        self.assertFalse(result["dynamic"]["executed"])
-
-    def test_case_without_dynamic_is_not_ignored(self):
-        result = check(BATCH / "Where", case="case.py")
-        self.assertEqual(result["tool_status"], "input_error")
 
     def test_requested_verifier_missing_is_unsupported(self):
         result = check(BATCH / "Where", mlir_opt=str(self.temp / "missing-mlir-opt"))
@@ -172,7 +159,7 @@ class FrameworkTests(unittest.TestCase):
             facts = json.loads(archive.read(saved["facts_member"]))
         self.assertEqual(saved["summary"], result["summary"])
         self.assertEqual(facts, result["facts"])
-        self.assertIn("## 3. 问题定位与 Agent 复核", Path(result["artifacts"]["report"]).read_text())
+        self.assertIn("## 3. 问题定位与原始 IR", Path(result["artifacts"]["report"]).read_text())
 
     def test_reports_do_not_overwrite_or_write_into_trace(self):
         target = self.copy_group()
@@ -203,10 +190,10 @@ class FrameworkTests(unittest.TestCase):
         out = self.temp / "cli"
         stdout = io.StringIO()
         with contextlib.redirect_stdout(stdout):
-            rc = main(["check", "--trace", str(BATCH / "Where"), "--out", str(out), "--dynamic"])
+            rc = main(["check", "--trace", str(BATCH / "Where"), "--out", str(out)])
         response = json.loads(stdout.getvalue())
         self.assertEqual(rc, response["exit_code"])
-        self.assertEqual(rc, 4)
+        self.assertEqual(rc, 0)
         self.assertTrue(Path(response["artifacts"]["evidence"]).is_file())
 
 

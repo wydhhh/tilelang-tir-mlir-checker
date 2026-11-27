@@ -10,7 +10,7 @@ from collections import Counter
 from pathlib import Path
 
 from . import __version__
-from .runtime import request_dynamic
+from .runtime import request_verification
 from .trace_io import InputError, STAGES, load_trace
 from .diagnostics import finding, locate
 from .rules import analyze_rules
@@ -179,6 +179,12 @@ def _verify_mlir(group, executable):
             "scope": "仅验证 MLIR 格式及注册操作约束，不证明与 TIR 语义等价。"}
 
 
+def _incomplete(worker):
+    return {"status": "not_completed", "runs": [], "reason": worker.get("reason"),
+            "logs": {key: worker[key] for key in ("worker_log", "worker_stdout", "worker_stderr")
+                     if worker.get(key)}}
+
+
 def _finish(result):
     result["summary"] = dict(Counter(c["status"] for c in result["checks"]))
     for status in ("match", "mismatch", "uncertain"):
@@ -188,32 +194,26 @@ def _finish(result):
     return result
 
 
-def analyze(trace_dir, *, dynamic=False, semantic=False, case=None, mlir_opt=None,
-            seed=0, timeout=120, max_steps=2_000_000, stages=None, translation=None,
-            tir_backend='ast', tir_python=None,mlir_backend='text',ir_python=None):
+def analyze(trace_dir, *, mlir_opt=None, timeout=120, tir_backend='ast', tir_python=None,
+            mlir_backend='text', ir_python=None):
     result = {
         "schema_version": 2, "tool_version": __version__,
         "created_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         "tool_status": "ok", "semantic_conclusion": "not_established",
         "input": {"root": str(Path(trace_dir).expanduser().resolve())},
         "checks": [], "facts": {}, "transitions": [], "diagnostics": [],
-        "findings": [], "rule_facts": {}, "support_inventory": {},
+        "findings": [], "rule_facts": {},
         "capabilities": {
             "trace_integrity": "implemented", "tir_ast_observer": "implemented",
             "mlir_text_observer": "implemented", "formal_tir_verifier": "not_requested",
-            "formal_mlir_verifier": "not_requested", "cross_stage_dataflow": "available_bounded_subset_not_requested",
+            "formal_mlir_verifier": "not_requested",
             "official_mlir_object_frontend":"not_requested",
-            "independent_dynamic_execution": "not_requested",
-            "bounded_interpreters": "available_with_numpy_and_case",
         },
-        "dynamic": {"status": "not_requested", "executed": False},
         "historical_execution": None,
         "limits": [
             "本报告是文件检查与局部事实观察，不是数学语义等价证明。",
             "Python AST 不等于 TVM TIR verifier；MLIR 文本索引不等于正式 parser。",
-            "受限解释器只覆盖明确支持的 IR 操作；未实现任意 IR 或未知调用；view/一维物理线程/同步仅覆盖明确列出的子集。",
-            "符号检查逐元素枚举当前有限形状；表达式相同仅在解释模型和契约内成立，表达式不同仍可能数学等价。",
-            "原有测试结果只作为历史元数据，不计入本次动态验证。",
+            "原有测试结果只作为历史元数据，不计入本次真机检查。",
         ],
     }
     try:
@@ -225,10 +225,6 @@ def analyze(trace_dir, *, dynamic=False, semantic=False, case=None, mlir_opt=Non
             raise InputError('ir_python 需要至少一个官方前端')
         if ir_python and tir_python and str(ir_python)!=str(tir_python):
             raise InputError('ir_python 与 tir_python 不能配置为不同解释器')
-        if case is not None and not (dynamic or semantic):
-            raise InputError("--case 必须配合 --dynamic 或 --semantic")
-        if translation is not None and not (dynamic and case is not None):
-            raise InputError("--translation 必须配合 --dynamic 和 --case")
         group = load_trace(trace_dir)
         result["input"] = group.public()
         result["historical_execution"] = {
@@ -246,9 +242,8 @@ def analyze(trace_dir, *, dynamic=False, semantic=False, case=None, mlir_opt=Non
         for index, stage in enumerate(STAGES):
             facts = tir_facts(group.text[stage]) if index < 3 else mlir_facts(group.text[stage])
             result["facts"][stage] = {"file": records[stage]["file"], **facts}
-        rules = analyze_rules(group, result['facts'], mlir_backend=mlir_backend,tir_backend=tir_backend)
+        rules = analyze_rules(group, result['facts'])
         result['rule_facts'] = rules['facts']
-        result['support_inventory'] = rules['support']
         result['findings'].extend(rules['findings'])
         for left, right in zip(STAGES, STAGES[1:]):
             result["transitions"].append({"from": left, "to": right,
@@ -262,7 +257,7 @@ def analyze(trace_dir, *, dynamic=False, semantic=False, case=None, mlir_opt=Non
                                for s in (left, right)], details={'left': result['facts'][left]['signature'],
                                                                 'right': result['facts'][right]['signature']}))
         for identifier, scope, detail in [
-            ("P1-formula", "数学公式、初始化与下标方向", "需要 Agent 追踪完整计算；没有调用 mHC 专用规则。"),
+            ("P1-formula", "数学公式、初始化与下标方向", "需要根据原始 IR 和数值证据核对。"),
             ("P2-dataflow", "全局输入到临时区再到输出", "局部事实不构成来源与写回覆盖证明。"),
             ("P3-precision", "类型转换的位置与舍入顺序", "已提供调用/操作行号；没有以转换指令数量推断精度正确。"),
             ("P4-control", "守卫、并行依赖与同步", "逻辑循环与物理线程映射仍需独立证据。"),
@@ -281,11 +276,9 @@ def analyze(trace_dir, *, dynamic=False, semantic=False, case=None, mlir_opt=Non
                 result['findings'].append(finding('VERIFY-MLIR',
                     'unsupported' if verification['status']=='unsupported' else 'tool_error',
                     'formal_verifier', verification['reason'], details={'runs':verification['runs']}))
-        if dynamic or semantic or tir_backend == 'tvm' or mlir_backend=='official':
-            execution=request_dynamic(group,case,dynamic=dynamic,seed=seed,stages=stages,
-                                      timeout=timeout,max_steps=max_steps,tir_backend=tir_backend,tir_python=tir_python,
-                                      mlir_backend=mlir_backend,ir_python=ir_python)
-            result["_evidence"]=execution.pop("_evidence",{})
+        if tir_backend == 'tvm' or mlir_backend == 'official':
+            execution = request_verification(group, timeout=timeout, tir_backend=tir_backend,
+                                             tir_python=tir_python, mlir_backend=mlir_backend, ir_python=ir_python)
             verification = execution.get('tir_verification')
             if verification is not None:
                 verification['logs'] = {key:execution[key] for key in
@@ -305,6 +298,7 @@ def analyze(trace_dir, *, dynamic=False, semantic=False, case=None, mlir_opt=Non
                     result['tool_status'] = 'tool_error' if verification['status'] == 'error' else 'unsupported'
             elif tir_backend == 'tvm':
                 result['capabilities']['formal_tir_verifier'] = 'not_completed'
+                result['tir_verification'] = _incomplete(execution)
             mlir_verification=execution.get('mlir_python_verification')
             if mlir_verification is not None:
                 mlir_verification['logs']={k:execution[k] for k in ('worker_log','worker_stdout','worker_stderr') if execution.get(k)}
@@ -322,36 +316,14 @@ def analyze(trace_dir, *, dynamic=False, semantic=False, case=None, mlir_opt=Non
                     result['tool_status']='tool_error' if mlir_verification['status']=='error' else 'unsupported'
             elif mlir_backend=='official':
                 result['capabilities']['official_mlir_object_frontend']='not_completed'
-            if dynamic or semantic:
-                result["dynamic"]=execution
-                merge_execution(result,group,execution,dynamic)
-            elif execution['status'] != 'passed':
-                result['tool_status'] = 'unsupported' if execution['status']=='unsupported' else 'tool_error'
+                result['mlir_python_verification'] = _incomplete(execution)
+            if execution['status'] != 'passed':
+                if execution['status'] == 'error' or result['tool_status'] == 'ok':
+                    result['tool_status'] = 'unsupported' if execution['status']=='unsupported' else 'tool_error'
                 if execution.get('reason'):
                     result['diagnostics'].append(execution['reason'])
                     result['findings'].append(finding('VERIFY-FRONTEND-ENVIRONMENT',result['tool_status'],
                         'formal_verifier',execution['reason']))
-        if translation is not None:
-            supplement = request_dynamic(group, case, dynamic=True, seed=seed, stages=stages,
-                                         timeout=timeout, max_steps=max_steps, translation=translation)
-            original_binding = result['dynamic'].get('cases_fingerprint')
-            translated_binding = supplement.get('cases_fingerprint')
-            supplement['input_binding'] = ('identical' if original_binding and original_binding == translated_binding
-                                            else 'original_inputs_unavailable')
-            if original_binding and translated_binding and original_binding != translated_binding:
-                supplement['input_binding'] = 'different'
-                supplement['status'] = 'error'
-                supplement['semantic_conclusion'] = 'input_binding_failed'
-                supplement['reason'] = '两轮适配产生的输入、参考或比较契约不一致，不能视为同输入补充验证'
-            result['agent_translation'] = supplement
-            # Translation evidence must never overwrite the interpreter evidence or verdict.
-            result.setdefault('_evidence', {}).update({
-                'agent_translation/'+name: data
-                for name, data in supplement.pop('_evidence', {}).items()})
-            result['findings'].extend(supplement.get('findings', []))
-            if supplement.get('reason'):
-                result['findings'].append(finding('AGENT-TRANSLATION-EXECUTION', 'uncertain',
-                    'agent_translation', supplement['reason']))
         locate(result['findings'], group)
     except InputError as exc:
         result["tool_status"] = "input_error"
@@ -362,51 +334,3 @@ def analyze(trace_dir, *, dynamic=False, semantic=False, case=None, mlir_opt=Non
         result["diagnostics"].append(f"{type(exc).__name__}: {exc}")
         result['findings'].append(finding('TOOL-ANALYSIS', 'tool_error', 'tool', f'{type(exc).__name__}: {exc}'))
     return _finish(result)
-
-
-def merge_execution(result,group,execution,requested_dynamic):
-    """Preserve static observations, add scoped symbolic and numeric evidence."""
-    status=execution['status']
-    result['findings'].extend(execution.get('findings', []))
-    code_status={'passed':'ok','mismatch':'mismatch','unsupported':'unsupported','error':'tool_error'}[status]
-    if result['tool_status']=='ok':
-        result['tool_status']=code_status
-    if execution.get('reason'):
-        result['diagnostics'].append(execution['reason'])
-        result['findings'].append(finding('EXEC-REQUEST', 'tool_error' if status == 'error' else 'unsupported',
-            'execution', execution['reason']))
-    records={s['id']:s for s in group.stages}
-    for number,item in enumerate(execution.get('symbolic',[])):
-        scope=('有限形状逐元素公式、来源与精度表达式' if item.get('kind')=='expression'
-               else '当前形状输出覆盖/解释模型')
-        evidence=[]
-        if item.get('kind')=='expression':
-            difference=item.get('first_difference') or {}
-            for side,key in [('left','from'),('right','to')]:
-                stage=item[key]
-                line=difference.get(side+'_writer_line')
-                evidence.append({'stage':stage,'file':records[stage]['file'],'lines':[line] if line else []})
-        elif item.get('stage'):
-            stage=item['stage']
-            evidence=[{'stage':stage,'file':records[stage]['file'],'lines':item.get('writer_lines',[])}]
-        check_status=item['status'] if item['status'] in {'match','mismatch','uncertain'} else 'uncertain'
-        detail=item.get('reason',f"用例 {item.get('case')}；详见 dynamic.symbolic[{number}]；有限枚举结果不推广到其他形状。")
-        result['checks'].append(_check(f'S-{number:03}',check_status,scope,detail,evidence))
-    for stage in STAGES:
-        tests=[t for t in execution.get('tests',[]) if t['stage']==stage]
-        if not tests:
-            continue
-        check_status=('mismatch' if any(t['status']=='mismatch' for t in tests) else
-                      ('uncertain' if any(t['status']=='unsupported' for t in tests) else 'match'))
-        result['checks'].append(_check('D-'+stage[:2],check_status,'当前测试集数值输出 vs 独立参考',
-            f"{len(tests)} 次输出比较；解释/原生后端和逐项反例见 dynamic.tests。",
-            [{'stage':stage,'file':records[stage]['file'],'lines':[]}]))
-    if execution.get('symbolic'):
-        result['capabilities']['cross_stage_dataflow']='bounded_element_provenance'
-    result['capabilities']['independent_dynamic_execution']=status if requested_dynamic else 'not_requested'
-    if execution.get('has_mismatch'):
-        result['semantic_conclusion']='bounded_counterexample'
-    elif status=='passed':
-        unresolved=any(i['status']!='match' for i in execution.get('symbolic',[]))
-        result['semantic_conclusion']=(('samples_passed_symbolic_unresolved' if requested_dynamic else 'bounded_expressions_unresolved') if unresolved else
-                                       ('bounded_checks_passed' if requested_dynamic else 'bounded_expressions_match'))

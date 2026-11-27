@@ -6,7 +6,7 @@ from pathlib import Path
 
 import numpy as np
 
-from tir_mlir_checker.execution import Unsupported
+from tir_mlir_checker.dtypes import Unsupported
 
 
 class NativeMLIR:

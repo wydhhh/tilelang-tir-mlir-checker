@@ -132,17 +132,17 @@ def test_cli_native_result_does_not_claim_official_verification(tmp_path, monkey
     monkeypatch.setattr(mlir_native, "execute_mlir", lambda *a, **kw:
                         mlir_native._aggregate({"03_native": native.native_status(0),
                                                 "04_native": native.native_status(0)}))
-    code = main(["run", "--adapter", str(adapter), "--out", str(out), "--execution-mode", "native",
+    code = main(["run", "--adapter", str(adapter), "--out", str(out),
                  "--seed", "11", "--tir-backend", "tvm", "--mlir-backend", "official",
                  "--ir-python", str(tmp_path / "missing-python"),
                  "--mlir-opt", str(tmp_path / "missing-mlir-opt")])
     data = json.loads(capsys.readouterr().out)
     assert code == data["exit_code"] == 4
     assert data["native_execution"]["stages"]["final_native"]["exit_code"] == 0
-    assert data["ir_check"]["dynamic_status"] == "not_requested"
-    assert data["ir_check"]["tir_verification"]["status"] != "passed"
-    assert data["ir_check"]["mlir_python_verification"]["status"] != "passed"
-    assert data["ir_check"]["mlir_verification"]["status"] != "passed"
+    assert "ir_check" not in data
+    assert data["tir_verification"]["status"] != "passed"
+    assert data["mlir_python_verification"]["status"] != "passed"
+    assert data["mlir_verification"]["status"] != "passed"
 
 
 @pytest.mark.skipif(platform.system() != "Linux" or platform.machine() != "riscv64",
@@ -163,4 +163,6 @@ def test_sg2044_native_add_one(tmp_path):
     assert native._rv64_elf(binary)
     assert hashlib.sha256(binary).hexdigest() == execution["binary"]["sha256"]
     assert execution["run_id"] == result["capture"]["run_id"]
-    assert result["ir_check"]["dynamic_status"] == "not_requested"
+    assert "ir_check" not in result
+    assert result["official_verification"]["tir_verification"]["status"] == "passed"
+    assert result["official_verification"]["mlir_python_verification"]["status"] == "passed"

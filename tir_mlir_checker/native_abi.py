@@ -25,7 +25,7 @@ _CTYPES = {"i1": ctypes.c_bool, "i8": ctypes.c_int8, "i16": ctypes.c_int16,
 
 
 def native_dtype(name):
-    from .execution import Unsupported, dtype
+    from .dtypes import Unsupported, dtype
 
     if name in ("f8E5M2", "float8_e5m2"):
         import numpy as np

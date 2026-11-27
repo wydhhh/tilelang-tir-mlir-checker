@@ -1,4 +1,4 @@
-"""Single-use compiler / ctypes worker. Never imported by the MCP transport."""
+"""Single-use compiler / ctypes worker. Machine code runs in an isolated process."""
 from __future__ import annotations
 
 from dataclasses import asdict
@@ -115,7 +115,7 @@ def _signatures(*sources):
 
 
 def _verified_signature(ir, source):
-    from .execution import Unsupported
+    from .dtypes import Unsupported
 
     mod = ir.Module.parse(source)
     if not mod.operation.verify():
@@ -226,7 +226,7 @@ def _register_tilelang_object_types():
 
 
 def _dynamic_contract(binding, name):
-    from .execution import Unsupported
+    from .dtypes import Unsupported
     from .tvm_frontend import identity
 
     if not binding:
@@ -271,7 +271,7 @@ def _row_major(shape):
 
 def _shape_expr(expr, variables):
     """Return a constant plus coefficients of unresolved shape variables."""
-    from .execution import Unsupported
+    from .dtypes import Unsupported
     kind = type(expr).__name__
     if kind == "IntImm":
         return int(expr.value), {}
@@ -292,7 +292,7 @@ def _shape_expr(expr, variables):
 
 
 def _same_signature(a, b):
-    from .execution import Unsupported
+    from .dtypes import Unsupported
     if len(a.params) != len(b.params) or a.name != b.name:
         raise Unsupported("03/04 入口名称或参数数量不一致")
     for i,(p,q) in enumerate(zip(a.params,b.params)):
@@ -306,7 +306,7 @@ def _same_signature(a, b):
 
 
 def _check_layout(signature, constraints, cases, tir_contract):
-    from .execution import Unsupported
+    from .dtypes import Unsupported
     import numpy as np
 
     buffers, params = tir_contract if tir_contract is not None else (None, None)
@@ -398,14 +398,14 @@ def _check_layout(signature, constraints, cases, tir_contract):
 
 
 def _verify_llvm_signature(llvm, signature):
-    from .execution import Unsupported
+    from .dtypes import Unsupported
     entry = re.search(r"^define void @" + re.escape(signature.name) + r"\(([^\n]*)\)[^\n]*\{$", llvm, re.M)
     if not entry or [p.strip().split()[0] for p in entry[1].split(",")] != signature.llvm_types():
         raise Unsupported("LLVM 入口与预期 flattened ABI 不一致")
 
 
 def _bridge(llvm, signature):
-    from .execution import Unsupported
+    from .dtypes import Unsupported
 
     name = signature.host_entry
     if name == signature.name:
@@ -441,7 +441,7 @@ def _command(args):
 
 
 def _verify_host():
-    from .execution import Unsupported
+    from .dtypes import Unsupported
 
     if platform.system() != "Linux" or platform.machine() != "riscv64" or os.getenv("LD_PRELOAD"):
         raise Unsupported("真机子进程需要 riscv64 Linux 且不接受 LD_PRELOAD")
@@ -512,7 +512,7 @@ def run_stage(request):
 
 def _build(request, source, signature, lowering):
     """Compile one verified checkpoint without importing any frontend framework."""
-    from .execution import Unsupported
+    from .dtypes import Unsupported
 
     tools = request["tools"]
     started = time.perf_counter()
@@ -565,7 +565,7 @@ def _build(request, source, signature, lowering):
 
 def main():
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-    from .execution import Unsupported
+    from .dtypes import Unsupported
 
     request = json.loads(Path(sys.argv[1]).read_text())
     try:

@@ -1,7 +1,4 @@
-"""Optional official MLIR parser/verifier. Never permits unregistered dialects.
-
-Operation objects, not their printed assembly, feed the separate simulator.
-"""
+"""Optional official MLIR parser/verifier. Never permits unregistered dialects."""
 from __future__ import annotations
 
 import hashlib
@@ -30,8 +27,7 @@ def identity():
     return result
 
 
-def load_stages(group):
-    loaded = {}
+def verify_stages(group):
     result = {'status':'passed','runs':[],
               'scope':'官方解析和注册操作的 verifier；不证明跨阶段数值等价、内存安全或真机正确。'}
     try:
@@ -42,7 +38,7 @@ def load_stages(group):
         result.update(status='unsupported',reason=f'匹配的 MLIR Python 接口不可用：{exc}')
         result['runs'] = [{'stage':stage,'status':'unsupported','failure_kind':'dependency_unavailable',
                            'diagnostic':str(exc)} for stage in STAGES[3:]]
-        return loaded,result
+        return result
     expected = group.metadata.get('mlir_environment',{})
     result['capture_identity_available']=bool(expected.get('python_sha256') or expected.get('extension_sha256'))
     mismatch = any(expected.get(k) and expected[k] != result['environment'].get(k)
@@ -53,7 +49,7 @@ def load_stages(group):
                   'text_sha256':hashlib.sha256(text.encode()).hexdigest(),'diagnostics':[]}
         result['runs'].append(record)
         if mismatch:
-            record.update(failure_kind='version_incompatible',diagnostic='MLIR Python/扩展指纹与采集环境不同；未静默回退文本执行。')
+            record.update(failure_kind='version_incompatible',diagnostic='MLIR Python/扩展指纹与采集环境不同；未降级为文本索引。')
             continue
         ctx = ir.Context()
         def diagnostic(diag):
@@ -69,7 +65,6 @@ def load_stages(group):
                 valid = bool(module.operation.verify())
                 record.update(status='passed' if valid else 'invalid_ir',verified=valid,
                               registered_dialects_only=True)
-                if valid: loaded[stage] = (ctx,module)
             except Exception as exc:
                 message = '\n'.join([str(exc)]+[d['message'] for d in record['diagnostics']])
                 registration_gap = any(s in message.lower() for s in
@@ -81,18 +76,4 @@ def load_stages(group):
                 handler.detach()
     states = {r['status'] for r in result['runs']}
     result['status'] = 'error' if 'invalid_ir' in states else ('passed' if states=={'passed'} else 'unsupported')
-    return loaded,result
-
-
-def verify_only(request):
-    from .trace_io import load_trace
-    group = load_trace(request['trace'])
-    result = {'status':'passed','executed':False}
-    if request.get('tir_backend') == 'tvm':
-        from .tvm_frontend import load_stages as load_tir
-        _, result['tir_verification'] = load_tir(group)
-    if request.get('mlir_backend') == 'official':
-        _, result['mlir_python_verification'] = load_stages(group)
-    states = {r['status'] for k,r in result.items() if k.endswith('verification')}
-    result['status'] = 'error' if 'error' in states else ('unsupported' if 'unsupported' in states else 'passed')
     return result
