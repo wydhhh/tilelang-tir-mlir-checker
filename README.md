@@ -28,3 +28,27 @@ tir-mlir-check show --trace ./trace --stage 03 --start 62 --end 68
 报告分别记录 TVM 的 SSA/良构校验、MLIR 官方解析和 verifier、外部 `mlir-opt` 结果，以及各原生阶段的数值结论。03 和 04 从各自快照独立降级，03 不重跑 03→04 优化；两阶段执行隔离在各自的子进程。只有 `run` 覆盖完整编译产物 `final_native`。数值通过仅覆盖已运行的用例，结构校验通过不能推出语义等价；阶段差异也不能单独归因到某个 Pass。
 
 标准输出为 JSON；检查产出 Markdown 和证据 ZIP，包含 Trace、原始诊断和可用的原生执行记录。退出码：`0` 请求的检查完成，`1` 数值差异，`2` 输入错误，`3` 验证/工具故障（含崩溃与超时），`4` 不支持。
+
+### 离线冻结压力用例
+
+在主机现有的 CPU PyTorch 环境中生成冻结包。生成器只加载指定版本的 MutaKernel_v2 压力策略，不需要 CUDA 或 LLM。支持已审核入口签名的 `Where`、`MatmulF32`、`Sum`，不会为任意 Trace 推测参考公式。
+
+```sh
+python tools/mutakernel_casegen.py --mutakernel-root /path/to/MutaKernel_v2 \
+  --operator Where --trace tests/fixtures/official_tir/where --seed 20261127 \
+  --out /tmp/where-frozen
+```
+
+把冻结包目录和对应 Trace 复制到 RV64 Linux 主机。包中的 `adapter.py` 直接提供 `make_cases(seed)`；数据已经冻结，执行时的种子不会重生成输入。加载器只使用标准库、NumPy，以及恢复低精度位型时所需的 `ml_dtypes`，不加载生成器、PyTorch 或 MutaKernel_v2。
+
+```sh
+tir-mlir-check check --trace /path/to/where-trace --case /path/to/where-frozen/adapter.py \
+  --out /path/to/check-result --tir-backend tvm --mlir-backend official \
+  --mlir-opt /path/to/bin/mlir-opt
+```
+
+无 Torch 的执行环境需预先配置匹配 Trace 的独立 TVM 及其所需的 TileLang C++ 对象注册。若上游完整初始化会导入 Torch，不能在该环境走这一初始化路径；这里只检查已捕获的 Trace。官方后端不可用时仍报错。
+
+格式 v1 由 `cases.json`、`cases.npz` 和适配器组成。JSON 记录来源、种子、策略、参数、输出槽和比较规则；加载先核对 NPZ 的 SHA-256，禁用 pickle。BF16 以 `uint16` 保存原始位型。每包最多 32 条、合计 64 MiB、单数组最多 100 万元素；非 C 连续输入直接拒绝。
+
+生成器只变异只读入槽，每条用例独立重算 NumPy 参考。为限定有限值域，`near_overflow` 探针取正幅度并对 Matmul、Sum 分别缩放 (2^{-5})、(2^{-6})；消去探针另外保留符号，并使用 1/32 网格限制归约顺序的舍入影响。比较仍沿用对应参考用例的规则，两阶段各自与参考比对。
