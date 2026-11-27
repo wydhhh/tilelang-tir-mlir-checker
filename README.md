@@ -2,6 +2,8 @@
 
 检查 TileLang 从 TIR 到结构化 MLIR（Linalg）的降级语义。独立编译 03/04 并在 RV64 上快速对照数值；出现差异时，可用 TIR/MLIR 解释器及原始 IR 行号溯源。
 
+![TileLang → MLIR 双引擎语义检查全景流](docs/architecture-flow.svg)
+
 ```text
 TileLang 算子 + 适配文件
           |
