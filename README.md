@@ -13,7 +13,7 @@ flowchart LR
     A["TileLang Kernel\n(adapter.py)"] -->|export / run| B["五阶段 Trace\n(00~02 TIR · 03~04 MLIR)"]
     B -->|check| C["结构校验\n(TVM / MLIR / mlir-opt)"]
     B -->|check --case / run| D["RV64 真机隔离执行\n(03_native · 04_native · final_native)"]
-    E["压力用例 / 冻结包\n(MutaKernel_v2 · NumPy 参考)"] --> D
+    E["压力用例 / 冻结包\n(MutaKernel_v2 · 独立参考)"] --> D
     D -->|退出码 0| F["Markdown 报告 + 证据 ZIP"]
     D -->|退出码 1 / 崩溃| G["diagnose 定位\n(阶段定界 → Pass 二分 → SSA 切片)"]
     G --> H["show 回查原始 IR 行号"]
@@ -152,7 +152,12 @@ def make_cases(seed):
 
 ### 结合 `generate_stress_cases()` 自动生成压力用例
 
-自定义算子无需编辑生成器，直接在 `make_cases(seed)` 中提供独立 NumPy 参考函数即可：
+仓库内置的 `third_party/MutaKernel_v2` 子模块**无需单独 `pip install`**，初始化后即可开箱使用，支持 **2 种调用方式**：
+
+1. **新算子推荐方式**：在 `adapter.py` 的 `make_cases(seed)` 中直接调用 `generate_stress_cases(..., policies="auto")`，自动调用子模块的 8 种浮点边界策略（`relop_boundary_hit`、`denormals`、`near_overflow`、`boundary_last_element`、`reduction_adversarial`、`alternating_sign`、`sparse`、`near_epsilon`），并为整数/布尔输入槽自动补充 `0`/`1`/`-1`/`128` 与交替掩码边界；
+2. **离线冻结包方式**：通过命令行运行 `tools/mutakernel_casegen.py` 预先生成静态冻结包（见下一节）。
+
+自定义算子无需修改生成器，只需在 `make_cases(seed)` 中提供**独立参考函数**（不限定纯 NumPy，可用 NumPy、CPU PyTorch、SciPy 或复用上游测试参考，只要不经过被测 TileLang RISC-V 编译链、最终返回 NumPy 数组即可）：
 
 ```python
 import numpy as np
@@ -169,7 +174,7 @@ def make_cases(seed):
         base_inputs=(x0,),
         reference=lambda a: np.square(a),
         seed=seed,
-        policies="auto",          # 自动混合多种浮点压力策略及整数/布尔边界
+        policies="auto",          # 自动调用 third_party/MutaKernel_v2 的 8 种浮点策略及整数/布尔边界
         mutable_slots=(0,),       # 可选：限定允许变异的输入槽位
         # domain_fn=...,          # 可选：约束除法/索引等受限定义域
         max_cases=16,             # 允许范围 1..32
@@ -178,13 +183,19 @@ def make_cases(seed):
     )
 ```
 
-> **约定说明**：`base_inputs` 仅传入只读输入张量，`generate_stress_cases()` 会自动在每个 `TestCase` 末尾追加零初始化输出缓冲并设置对应的 `outputs` 下标；缺少 PyTorch 或 `third_party/MutaKernel_v2` 依赖时会直接报错。
+> **约定说明**：`base_inputs` 仅传入只读输入张量，`generate_stress_cases()` 会自动在每个 `TestCase` 末尾追加零初始化输出缓冲并设置对应的 `outputs` 下标；缺少 PyTorch 或未初始化 `third_party/MutaKernel_v2` 时会直接报错。
+>
+> **独立参考的编写与 Agent 协作**：新算子的参考函数除手写或复用上游测试外，也可由 Agent 依据算子的**数学定义/规格**独立起草，经人工快速核对公式口径后再投入验证（避免机械照抄被测 Kernel 的逐行实现，防止将源码自身的错误带入参考答案）。
 
 ---
 
 ## 离线冻结压力用例（`MutaKernel_v2`）
 
-默认可在 SG2044 本机用已有 CPU PyTorch 环境生成纯数据冻结包，再在同一台机器运行 `check`、`diagnose` 和 `show`；若目标板无 PyTorch，也可在其他主机生成后把冻结包与 Trace 一并拷上板。
+**冻结包（Frozen Bundle）**是将压力用例的**输入数组**与**独立参考答案**预先一次性计算并固化为静态文件（`cases.npz` + `cases.json` + 4 行 `adapter.py`）的目录：
+
+- **免重复生成、执行零 PyTorch**：`MutaKernel_v2` 生成压力用例需加载 PyTorch；固化为冻结包后，后续反复执行 `check` / `diagnose` 仅通过纯 NumPy 读取静态数据，不再重新生成输入，也不加载 PyTorch。
+- **跨阶段、跨轮次逐 bit 一致**：`03`、`04` 及 Pass 二分复跑读取的始终是逐 bit 相同的同一份输入与参考答案，保证问题稳定复现。
+- **单机/跨机通用**：默认可直接在 SG2044 本机用 CPU PyTorch 生成冻结包并同机执行；若目标板未安装 PyTorch，也可在个人主机（Mac/x86）生成后将冻结包与 Trace 拷贝上板直接运行。
 
 内置生成器 `tools/mutakernel_casegen.py` 支持已审核入口签名的 `Where`、`MatmulF32`、`Sum`（不会为任意未知 Trace 推测参考公式）：
 
@@ -206,34 +217,61 @@ tir-mlir-check check \
   --mlir-opt /path/to/bin/mlir-opt
 ```
 
-对于自定义算子，若需要把压力生成与真机进程彻底隔开，可先调用 `save_frozen_cases()` 导出冻结包，再用生成的 `adapter.py` 执行。
+对于自定义算子，若需要将压力生成与真机执行进程彻底解耦，可先调用 `save_frozen_cases()` 导出冻结包，再使用生成的 `adapter.py` 执行。
 
 ### 冻结包格式 v1 契约
 
 - 目录由 `cases.json`、`cases.npz` 与 `adapter.py` 组成；JSON 记录来源、种子、策略、参数、输出槽和比较规则；加载禁用 `pickle`，执行时传入的 `--seed` 不会重生成已冻结输入。
-- 加载器仅使用标准库、NumPy，以及恢复低精度位型所需的 `ml_dtypes`（BF16 和 FP8 分别以 `uint16` 和 `uint8` 保存原始位型）。
-- 规模上限：每包最多 `32` 条用例、合计不超过 `64 MiB`、单数组不超过 `1,000,000` 个元素；拒绝非 C 连续输入。
-- 数值域控制：生成器只变异只读输入槽并逐条重算 NumPy 参考；`near_overflow` 探针取正幅度并对 `MatmulF32`、`Sum` 分别按 $2^{-5}$、$2^{-6}$ 缩放；消去探针另外保留符号，并使用 `1/32` 网格限制归约顺序的舍入影响。
+- 加载器仅依赖标准库、NumPy 及恢复低精度位型所需的 `ml_dtypes`（BF16 与 FP8 分别以 `uint16` 与 `uint8` 保存原始位型）。
+- 规模上限：每包最多 `32` 条用例、总缓冲不超过 `64 MiB`、单数组不超过 `1,000,000` 个元素；拒绝非 C 连续输入。
+- 数值域控制：生成器仅变异只读输入槽并逐条重算独立参考（内置算子默认采用 NumPy 实现）；`near_overflow` 探针取正幅度并对 `MatmulF32`、`Sum` 分别按 $2^{-5}$、$2^{-6}$ 缩放；消去探针保留符号，并使用 `1/32` 网格控制归约顺序的舍入影响。
 
 ---
 
-## 真机反例定位（`diagnose`）
+## 真机反例定位（`diagnose`）与三段归因
 
-当真机检出数值差异或内核运行崩溃时，运行 `tir-mlir-check diagnose --trace TRACE --case CASE.py --out NEW_DIR`，产出 `diagnosis.json` 与 `diagnosis.md` 会记录：
+当 `run` 或 `check` 检出数值差异（退出码 `1`）或内核运行崩溃时，首先根据三路真机结果切分责任区间：
 
-1. **阶段定界**：隔离复测 `03_native` 与 `04_native`，冻结单条最小失败用例并记录首个反例或内核运行信号（完整编译产物 `final_native` 另由 `run` 验证）。
-2. **Pass 前缀二分**：只有 `03` 通过且 `04` 失败时才尝试对 `03→04` 的 `mlir-opt` Pass 序列（可用 `--passes` 指定）做二分复跑，并在证据一致时导出 `before_pass.mlir`、`after_pass.mlir` 与 diff。
-3. **反向 SSA 切片**：从出错输出回溯候选操作行号，配合 `tir-mlir-check show` 核对原始 IR。
+| 真机现象 | 问题区间 | 处置方式 |
+| :--- | :--- | :--- |
+| **`03_native` 已失败** | **`00→02→03`**（TIR→MLIR 降级、Kernel 源码或参考公式） | 运行 `diagnose`，**跳过 Pass 二分**，直接对 `03` 执行静态反向 SSA 切片 |
+| **`03_native` 通过，`04_native` 失败** | **`03→04` MLIR Pass 流水线** | 运行 `diagnose`，对 `mlir-opt` Pass 序列执行 **$O(\log N)$ 前缀二分** |
+| **`03`/`04` 均通过，仅 `final_native` 失败** | **`04→final` 上游后端编译或打包链路** | 排查 `run` 产出的 `final_native_report`（`diagnose` 仅覆盖 `03`/`04`） |
 
-> **诊断边界**：Pass 结论仅覆盖当前反例及实测相邻前缀；二分假定前缀结果单调，不扫描其他跃迁。
+针对前两种情况运行 `tir-mlir-check diagnose --trace TRACE --case CASE.py --out NEW_DIR`，工具会先单独冻结**首个失败用例**（`counterexample/adapter.py`），再执行定位并输出 `diagnosis.json` 与 `diagnosis.md`：
+
+### 1. Pass 前缀二分（`03` 通过、`04` 失败）
+
+- **机制说明**：从 `03` 到 `04` 由 `mlir-opt` 依次执行一组改写 Pass（默认 5 步：`canonicalize, cse, func.func(convert-linalg-to-loops), canonicalize, cse`，可通过 `--passes` 自定义）。前缀二分每次从 `03` 出发仅施加**前 $k$ 个 Pass**，独立编译为 `.so` 并用该条最小反例在真机上复跑，通过 $O(\log N)$ 折半查找锁定首个引入数值偏差或崩溃的 Pass。
+- **执行步骤**：先校验两端点（前缀 `0` 须通过、全 Pass 须复现同一故障，否则返回 `inconclusive` 而不强行归因）→ 对 `[0, N]` 折半收缩区间 → 锁定相邻“通过→失败”跃迁 Pass，输出 `before_pass.mlir`、`after_pass.mlir` 与最小差异补丁 `pass_diff.patch`。
+- **确定性保障**：调用 `mlir-opt` 时强制启用 `--mlir-disable-threading`；判定“同一反例”按 `(用例名, 输出参数下标, 元素坐标)` 三元组比对，避免后续 Pass 改写错误数值导致二分中断。
+
+### 2. 静态反向 SSA 切片（`03` 失败，或辅助分析 `after_pass.mlir`）
+
+- **机制说明**：MLIR 采用 **SSA（Static Single Assignment，静态单赋值）** 形式，每个 `%变量` 全文件仅赋值一次；**反向切片**从出错终点（向失败输出参数写入的指令）出发，沿 `%变量` 定义链、外层控制流（`scf.if`/循环）及临时内存的 `store/load` 反向回溯，滤除与目标输出无关的指令，收敛出最小候选指令集：
+  ```mlir
+  L50: %23 = memref.load %cond[%i]   // ③ 追到条件读取
+  L51: %24 = arith.cmpi eq, %23, 0   // ② 追到条件比较（候选嫌疑行）
+  L52: %25 = scf.if %24 { ... }      // ① 追到分支选择
+  L80: memref.store %25, %out[%i]    // 起点：出错输出写回
+  ```
+- **输出结果**：按原始行号列出候选 OP（覆盖 `memref.store`、`affine.store`、`memref.atomic_rmw` 等），对常见 OP 附带 `codegen_riscv.cc` 候选降级规则行号提示，并在报告末尾生成可直接执行的 `tir-mlir-check show` 命令用于核对原始 IR 上下文。
+
+### 3. `final_native` 单独失败时的排查
+
+`04_native` 由 Checker 从 `04` 快照独立编译调用，而 `final_native` 是 `tilelang.compile()` 完整后端（`libgen.py` + `wrapper.py`）直接生成的最终 `.so`。当 `03`/`04` 均通过唯独 `final_native` 失败时，可对照 `run` 保存的两份 `.so` 与 `final_native_report`，重点核查上游编译/链接参数差异、Host Wrapper 传参/打包（如 `out_idx`、低精度布局）或使用 `objdump` 对比反汇编。
+
+> **诊断边界**：Pass 结论仅覆盖当前反例及实测相邻前缀（假定前缀结果单调，不扫描其他跃迁）；反向切片为静态保守候选，最终根因须结合 `show` 由人工或 Agent 读原文确认。
 
 ---
 
-## 验证边界与设计细节
+## 验证边界、比对模式与 Agent 协作
 
-- **独立降级与子进程隔离**：`03` 和 `04` 从各自快照独立降级编译（`03` 不重跑 `03→04` 优化），两阶段在隔离子进程中运行。
+- **数值比对模式**：支持 `bitwise`（原始字节逐 bit 精确一致，适用于 `Where`、整数/位运算、逻辑比较与搬运类算子）与 `tolerance`（`|actual - expected| <= atol + rtol * |expected|`，适用于矩阵乘、归约、`Softmax` 与超越函数等存在浮点累加顺序差异的算子）。
+- **独立降级与子进程隔离**：`03` 和 `04` 从各自快照独立降级编译（`03` 不重跑 `03→04` 优化），两阶段在隔离子进程中运行，预填只写输出哨兵（普通输出 `0xA5`、布尔输出双哨兵 `0x00`/`0x01`）防止漏写假通过；真机执行拒绝非空 `LD_PRELOAD`，且 `<llvm_root>/lib` 下须具备 `libmlir_c_runner_utils.so` 与 `libmlir_runner_utils.so`。
 - **Clang 优化级别**：默认 `-O2`（与上游一致）；可通过环境变量 `TILELANG_RISCV_CLANG_OPT_LEVEL=0` 指定 `-O0`，原生结果记录实际生效级别。
-- **就地编辑与目录复用**：可直接编辑本地阶段 IR 再跑 `check`、`diagnose` 或 `show`，`manifest.json` 仅作可选元数据，无需刷新旧指纹；`--out` 可复用本工具创建的标记目录，拒绝覆盖未标记的非空目录（请勿与输入 Trace 重叠或包含适配器）。
+- **就地编辑与目录复用**：可直接编辑本地阶段 IR 后重跑 `check`、`diagnose` 或 `show`，`manifest.json` 仅作可选元数据，无需刷新旧指纹；`--out` 可复用本工具创建的标记目录，拒绝覆盖未标记的非空目录（请勿与输入 Trace 重叠或包含适配器）。
+- **Checker 与 Agent 分工**：Checker 为纯确定性取证工具（负责编译、隔离执行、三段归因、Pass 二分与切片）；Agent 可按 `skills/tir-mlir-check/SKILL.md` 协助起草独立参考（人工核对）、编排 CLI 命令、调用 `show` 精读嫌疑 IR 语义并追查编译器源码。
 - **证据口径**：结构校验通过不能推出语义等价；数值通过仅覆盖已运行用例；`check` 的官方 TIR 子进程仅加载匹配 Trace 的独立 TVM 与 TileLang C++ 类型注册，不初始化 TileLang Python（完整 `export` / `run` 的上游 TileLang 依赖另计）。
 
 ---
