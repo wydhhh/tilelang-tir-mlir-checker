@@ -37,6 +37,10 @@ def main(argv=None):
         command.add_argument("--mlir-translate", help="原生构建用 mlir-translate")
         command.add_argument("--clang", help="原生构建用 clang")
         command.add_argument("--llvm-root", help="原生构建的工具链及运行库根目录")
+        command.add_argument("--opt-backend", choices=["mlir", "buddy"],
+                             help="opt 接口：mlir=LLVM 树里的官方 mlir-opt；buddy=buddy-mlir 构建的 buddy-opt")
+        command.add_argument("--buddy-opt", help="buddy 后端的 buddy-opt 可执行文件")
+        command.add_argument("--buddy-root", help="buddy-mlir 构建根目录（含 bin/buddy-opt）")
     diagnose = commands.add_parser("diagnose", help="真机反例定位：阶段、Pass 前缀与反向 SSA 切片",
                                    description="0 无差异；1 检出差异；2 输入错误；3 工具故障；4 不支持。")
     for flag in ("trace", "case", "out"):
@@ -44,8 +48,10 @@ def main(argv=None):
     diagnose.add_argument("--passes", help="逗号分隔的顶层 Pass 序列")
     diagnose.add_argument("--seed", type=int, default=0)
     diagnose.add_argument("--timeout", type=int, default=120, help="每个隔离步骤的超时秒数（1–3600）")
-    for flag in ("mlir-opt", "mlir-translate", "clang", "llvm-root"):
+    for flag in ("mlir-opt", "mlir-translate", "clang", "llvm-root", "buddy-opt", "buddy-root"):
         diagnose.add_argument("--" + flag)
+    diagnose.add_argument("--opt-backend", choices=["mlir", "buddy"],
+                          help="opt 接口：mlir=LLVM 树里的官方 mlir-opt；buddy=buddy-mlir 构建的 buddy-opt")
     show = commands.add_parser("show", help="按当前文件行号返回 IR")
     show.add_argument("--trace", required=True)
     show.add_argument("--stage", required=True, choices=["00", "01", "02", "03", "04"])
@@ -60,7 +66,9 @@ def main(argv=None):
 
             response = diagnose_trace(args.trace, args.case, args.out, passes=args.passes,
                                       seed=args.seed, timeout=args.timeout, mlir_opt=args.mlir_opt,
-                                      mlir_translate=args.mlir_translate, clang=args.clang, llvm_root=args.llvm_root)
+                                      mlir_translate=args.mlir_translate, clang=args.clang,
+                                      llvm_root=args.llvm_root, opt_backend=args.opt_backend,
+                                      buddy_opt=args.buddy_opt, buddy_root=args.buddy_root)
         elif args.command == "export":
             from .capture import export_trace
 
@@ -72,7 +80,8 @@ def main(argv=None):
             _validate_timeout(args.timeout)
             if args.operator is not None:
                 validate_operator_name(args.operator)
-            tools = {key: getattr(args, key) for key in ("mlir_translate", "clang", "llvm_root")
+            tools = {key: getattr(args, key) for key in ("mlir_translate", "clang", "llvm_root",
+                                                         "opt_backend", "buddy_opt", "buddy_root")
                      if getattr(args, key) is not None}
             options = {key: getattr(args, key) for key in ("seed", "mlir_opt", "tir_backend", "tir_python",
                                                           "mlir_backend", "ir_python")}

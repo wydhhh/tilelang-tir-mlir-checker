@@ -103,7 +103,31 @@ tir-mlir-check show --trace ./trace --stage 03 --start 62 --end 68
 - **执行控制**：`--operator NAME`、`--seed N`、`--timeout SECONDS`（1–3600）
 - **官方校验后端**：`--tir-backend {ast,tvm}`、`--mlir-backend {text,official}`、`--tir-python PY`、`--ir-python PY`
 - **原生工具链路径**：`--mlir-opt BIN`、`--mlir-translate BIN`、`--clang BIN`、`--llvm-root DIR`
+- **opt 接口**：`--opt-backend {mlir,buddy}`、`--buddy-opt BIN`、`--buddy-root DIR`
 - **自定义诊断 Pass 列表**：`diagnose` 支持 `--passes "pass1,pass2,..."`
+
+#### opt 接口：官方 `mlir-opt` / buddy-mlir `buddy-opt`
+
+`03→04` 与 `diagnose` 的前缀二分都通过同一个 MLIR Pass 管理器执行。默认
+（`--opt-backend mlir`，也可设 `TIR_MLIR_OPT_BACKEND=mlir`）使用 `--mlir-opt`
+或 `$TIR_MLIR_LLVM_ROOT/bin/mlir-opt`；`--opt-backend buddy` 改用 buddy-mlir
+构建树里的 `buddy-opt`：
+
+```sh
+tir-mlir-check check \
+  --trace ./trace --case ./reference_cases.py --out ./check-result \
+  --opt-backend buddy \
+  --buddy-opt /path/to/buddy-mlir/build/bin/buddy-opt \
+  --llvm-root /path/to/buddy-mlir/llvm/build
+```
+
+- `--buddy-opt` 优先；其次 `$TIR_MLIR_BUDDY_OPT`；再次 `--buddy-root/bin/buddy-opt`；
+  再尝试与 `$TIR_MLIR_LLVM_ROOT`（`<buddy-mlir>/llvm/build`）并列的
+  `<buddy-mlir>/build/bin/buddy-opt`；最后回落到 `PATH` 中的 `buddy-opt`。
+- `buddy-opt` 只替换 opt 驱动；`mlir-translate`、`clang`、`llc` 与运行库仍从
+  `--llvm-root` / `$TIR_MLIR_LLVM_ROOT` 解析，避免混用两套 LLVM 构建。
+- 实际使用的后端与二进制路径写入 `native.json` 的 `toolchain.opt_backend` /
+  `toolchain.mlir-opt`，并进入 `diagnose` 的 `tools` 证据。
 
 完整选项请执行 `tir-mlir-check <subcommand> --help`。
 

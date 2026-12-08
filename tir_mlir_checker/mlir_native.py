@@ -32,30 +32,68 @@ def _write_json(path, obj):
     temp.replace(path)
 
 
-def _toolchain(*, mlir_opt=None, mlir_translate=None, clang=None, llvm_root=None):
+OPT_BACKENDS = ("mlir", "buddy")
+
+
+def _resolve_opt(*, backend, mlir_opt, buddy_opt, buddy_root, root):
+    """Choose the MLIR optimizer driver for the requested backend.
+
+    Both backends execute the same MLIR pass manager; ``buddy`` selects the
+    binary produced by buddy-mlir's own build tree, ``mlir`` the LLVM tree.
+    """
+    if backend == "buddy":
+        if buddy_opt:
+            return os.path.expanduser(buddy_opt)
+        if env := os.getenv("TIR_MLIR_BUDDY_OPT"):
+            return os.path.expanduser(env)
+        if buddy_root:
+            return str(Path(buddy_root).expanduser() / "bin/buddy-opt")
+        if root:
+            # Standard layout: <buddy-mlir>/llvm/build is the LLVM root,
+            # <buddy-mlir>/build is the buddy-mlir build.
+            sibling = Path(root).expanduser().parent.parent / "build/bin/buddy-opt"
+            if sibling.is_file():
+                return str(sibling)
+        return "buddy-opt"
+    return mlir_opt or os.getenv("TIR_MLIR_MLIR_OPT") or (str(Path(root) / "bin/mlir-opt") if root else "mlir-opt")
+
+
+def _toolchain(*, mlir_opt=None, mlir_translate=None, clang=None, llvm_root=None,
+               opt_backend=None, buddy_opt=None, buddy_root=None):
     root = llvm_root or os.getenv("TIR_MLIR_LLVM_ROOT") or os.getenv("TILELANG_RISCV_LLVM_ROOT")
-    opt = mlir_opt or os.getenv("TIR_MLIR_MLIR_OPT") or (str(Path(root) / "bin/mlir-opt") if root else "mlir-opt")
-    found = shutil.which(os.path.expanduser(opt))
+    backend = (opt_backend or os.getenv("TIR_MLIR_OPT_BACKEND")
+               or ("buddy" if (buddy_opt or buddy_root) else "mlir")).lower()
+    if backend not in OPT_BACKENDS:
+        return {}, f"未知 opt backend：{backend}（可选 {'、'.join(OPT_BACKENDS)}）"
+    opt = _resolve_opt(backend=backend, mlir_opt=mlir_opt, buddy_opt=buddy_opt,
+                       buddy_root=buddy_root, root=root)
+    opt_name = "buddy-opt" if backend == "buddy" else "mlir-opt"
+    found = shutil.which(opt)
     if not found:
-        return {}, f"找不到 mlir-opt：{opt}"
+        return {}, f"找不到 {opt_name}：{opt}"
     # Keep the selected bin directory; individual binaries may be symlinks
     # into a different tree with a different runtime.
     bindir = Path(found).absolute().parent
-    tools = {"mlir-opt": str(Path(found).absolute())}
+    # buddy-opt lives outside the LLVM tree, so companion tools come from the
+    # LLVM root first and only then from the opt binary's own directory.
+    llvm_bindir = Path(root).expanduser() / "bin" if root else bindir
+    tools = {"mlir-opt": str(Path(found).absolute()), "opt_backend": backend}
     for key, explicit, override in (("mlir-translate", mlir_translate, "TIR_MLIR_MLIR_TRANSLATE"),
                                     ("clang", clang, "TIR_MLIR_CLANG")):
-        name = explicit or os.getenv(override) or str(bindir / key)
-        found = shutil.which(os.path.expanduser(name))
-        if not found:
-            return {}, f"找不到 {key}：{name}"
-        tools[key] = str(Path(found).absolute())
-    runtime = Path(llvm_root or os.getenv("TIR_MLIR_LLVM_ROOT") or bindir.parent).expanduser()
+        name = explicit or os.getenv(override)
+        candidates = [name] if name else [str(llvm_bindir / key), str(bindir / key)]
+        resolved = next((path for path in candidates if shutil.which(path)), None)
+        if not resolved:
+            return {}, f"找不到 {key}：{name or candidates[0]}"
+        tools[key] = str(Path(shutil.which(resolved)).absolute())
+    runtime = Path(llvm_root or os.getenv("TIR_MLIR_LLVM_ROOT")
+                   or (bindir.parent if backend == "mlir" else llvm_bindir.parent)).expanduser()
     tools["runtime_lib"] = str(runtime.absolute() / "lib")
     for lib in ("libmlir_c_runner_utils.so", "libmlir_runner_utils.so"):
         if not (Path(tools["runtime_lib"]) / lib).is_file():
             return {}, f"找不到编译运行库：{Path(tools['runtime_lib']) / lib}"
     # libgen uses llc for .o/.s only. Record availability; the .so path uses clang.
-    tools["llc"] = shutil.which(str(bindir / "llc"))
+    tools["llc"] = shutil.which(str(llvm_bindir / "llc")) or shutil.which(str(bindir / "llc"))
     return tools, None
 
 
@@ -185,7 +223,8 @@ def _execute_stage(work, request, timeout):
 
 
 def execute_mlir(trace_dir, case, out_dir, *, stages=MLIR_STAGES, seed=0, timeout=120,
-                 mlir_opt=None, mlir_translate=None, clang=None, llvm_root=None, deterministic=False):
+                 mlir_opt=None, mlir_translate=None, clang=None, llvm_root=None,
+                 opt_backend=None, buddy_opt=None, buddy_root=None, deterministic=False):
     """Run one or both MLIR checkpoints; never call tilelang.compile or a simulator."""
     if not stages or len(set(stages)) != len(stages) or any(s not in MLIR_STAGES for s in stages):
         raise InputError("真机阶段必须是非空、不重复的 03_mlir_linalg / 04_mlir_final")
@@ -195,7 +234,9 @@ def execute_mlir(trace_dir, case, out_dir, *, stages=MLIR_STAGES, seed=0, timeou
     case = Path(case).expanduser().resolve()
     group = load_trace(trace_dir)
     out = output_path(out_dir, trace=group.root, adapter=case)
-    tools, reason = _environment(mlir_opt=mlir_opt, mlir_translate=mlir_translate, clang=clang, llvm_root=llvm_root)
+    tools, reason = _environment(mlir_opt=mlir_opt, mlir_translate=mlir_translate, clang=clang,
+                                 llvm_root=llvm_root, opt_backend=opt_backend,
+                                 buddy_opt=buddy_opt, buddy_root=buddy_root)
     if reason:
         return native_status(4, reason)
 

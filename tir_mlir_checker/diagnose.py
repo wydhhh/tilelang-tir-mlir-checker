@@ -436,6 +436,8 @@ def diagnose(trace_dir, case, out_dir, *, passes=None, seed=0, timeout=120, **to
                                         2: "input_error", 3: "tool_error", 4: "unsupported"}[code],
                       artifacts=dict(native["artifacts"]), diagnostics=native["diagnostics"])
         opt = native.get("toolchain", {}).get("mlir-opt")
+        result["tools"]["opt_backend"] = native.get("toolchain", {}).get("opt_backend")
+        result["tools"]["mlir_opt"] = opt
         if opt:
             result["tools"]["mlir_reduce_available"] = shutil.which(str(Path(opt).parent / "mlir-reduce")) is not None
         stages = native.get("stages", {})

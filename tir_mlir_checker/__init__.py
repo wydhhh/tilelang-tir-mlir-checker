@@ -16,7 +16,8 @@ def _inspect(trace_dir, *, operator_name=None, **options):
 
 def check(trace_dir, *, out_dir=None, case=None, seed=0, timeout=120, mlir_opt=None,
           operator_name=None, tir_backend='ast', tir_python=None, mlir_backend='text',
-          ir_python=None, mlir_translate=None, clang=None, llvm_root=None):
+          ir_python=None, mlir_translate=None, clang=None, llvm_root=None,
+          opt_backend=None, buddy_opt=None, buddy_root=None):
     """Verify a trace, and when given explicit cases compare RV64 outputs with their references."""
     from .report import write_report
     from .trace_io import InputError
@@ -25,7 +26,9 @@ def check(trace_dir, *, out_dir=None, case=None, seed=0, timeout=120, mlir_opt=N
                    tir_backend=tir_backend, tir_python=tir_python, mlir_backend=mlir_backend,
                    ir_python=ir_python)
     tools = {key: value for key, value in dict(mlir_translate=mlir_translate, clang=clang,
-                                               llvm_root=llvm_root).items() if value is not None}
+                                               llvm_root=llvm_root, opt_backend=opt_backend,
+                                               buddy_opt=buddy_opt, buddy_root=buddy_root).items()
+             if value is not None}
     if case is not None:
         from pathlib import Path
         from tempfile import mkdtemp
